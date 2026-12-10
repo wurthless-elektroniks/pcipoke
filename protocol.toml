@@ -1,0 +1,292 @@
+# pcipoke wire protocol: the single source of truth.
+#
+# tools/gen_proto.py turns this file into agent/proto.h (C) and
+# client/pcipoke_proto.py (Python). Edit this file, never the generated ones.
+#
+# Framing (both directions): u8 type, u24 payload length, payload.
+# Everything is little-endian. One client at a time, one request at a time;
+# each request gets exactly one reply.
+#
+# A reply has the request's type, or type ERROR (0xFF) if the command failed.
+# BATCH carries concatenated commands (each with its own header) and replies
+# with concatenated replies; execution stops after the first ERROR, which is
+# then the last sub-reply.
+#
+# Field types:
+#   u8 u16 u32       unsigned little-endian integers
+#   bytes[N]         N raw bytes
+#   Name[N]          N copies of struct Name
+#   Name[*]          as many structs as fill the rest of the payload (last field only)
+#   bytes[*]         the rest of the payload as raw bytes (last field only)
+
+[protocol]
+name = "pcipoke"
+version = 1
+tcp_port = 20560
+header_size = 4
+max_payload = 0xFFFFFF          # u24 length limit
+max_buffered = 1048576          # largest buffered request or reply (BATCH, BLK_WR/BLK_RD inside a batch)
+beacon_group = "239.255.80.80"
+beacon_port = 20560
+beacon_magic = 0x4B504350       # "PCPK" in little-endian byte order
+
+# Access widths are given in bytes: 1, 2 or 4. Addresses must be aligned to the width.
+
+[[struct]]
+name = "Bar"
+doc = "One PCI resource as assigned by the kernel (BAR0-5, then expansion ROM)."
+fields = [
+  { name = "start", type = "u32", doc = "physical (or I/O port) start address, 0 if unassigned" },
+  { name = "size",  type = "u32", doc = "size in bytes, 0 if unassigned" },
+  { name = "flags", type = "u32", doc = "kernel resource flags: 0x100 I/O, 0x200 memory, 0x2000 prefetchable" },
+]
+
+[[struct]]
+name = "PciDev"
+doc = "One PCI function."
+fields = [
+  { name = "bdf",           type = "u16",    doc = "bus << 8 | device << 3 | function (domain 0)" },
+  { name = "vendor",        type = "u16" },
+  { name = "device",        type = "u16" },
+  { name = "revision",      type = "u8" },
+  { name = "header_type",   type = "u8" },
+  { name = "class_code",    type = "u32",    doc = "24-bit class code (class << 16 | subclass << 8 | prog-if)" },
+  { name = "subsys_vendor", type = "u16" },
+  { name = "subsys_id",     type = "u16" },
+  { name = "bars",          type = "Bar[7]" },
+]
+
+[[struct]]
+name = "Beacon"
+doc = "UDP multicast presence packet, sent once a second while no client is connected (agent option -b)."
+fields = [
+  { name = "magic",    type = "u32" },
+  { name = "version",  type = "u8" },
+  { name = "reserved", type = "u8" },
+  { name = "tcp_port", type = "u16" },
+  { name = "boot_id",  type = "bytes[16]" },
+  { name = "instance", type = "u32" },
+]
+
+[[error]]
+name = "BAD_CMD"
+code = 1
+doc = "unknown command type"
+
+[[error]]
+name = "BAD_LEN"
+code = 2
+doc = "payload length wrong for the command"
+
+[[error]]
+name = "BAD_ARG"
+code = 3
+doc = "bad width, misaligned address or offset, or other invalid argument"
+
+[[error]]
+name = "MAP"
+code = 4
+doc = "could not map the physical address; detail = errno"
+
+[[error]]
+name = "TIMEOUT"
+code = 5
+doc = "POLL timed out; detail = last value read"
+
+[[error]]
+name = "TOO_BIG"
+code = 6
+doc = "request or reply larger than the agent will buffer"
+
+[[error]]
+name = "NOT_ALLOWED"
+code = 7
+doc = "command not allowed here (BATCH or REBOOT inside a BATCH)"
+
+[[error]]
+name = "IO"
+code = 8
+doc = "a system call failed; detail = errno"
+
+[[error]]
+name = "NO_IOPL"
+code = 9
+doc = "port I/O and PCI config access are unavailable (iopl failed at startup)"
+
+[[command]]
+name = "INFO"
+code = 0x01
+doc = "Describe the agent, the boot and the PCI devices."
+request = []
+reply = [
+  { name = "proto_version", type = "u16" },
+  { name = "agent_version", type = "u16" },
+  { name = "boot_id",       type = "bytes[16]", doc = "kernel per-boot UUID, all zero if unavailable" },
+  { name = "instance",      type = "u32",       doc = "counts agent starts since this boot (1 = first)" },
+  { name = "mem_total_kb",  type = "u32" },
+  { name = "mem_free_kb",   type = "u32" },
+  { name = "resv_base",     type = "u32",       doc = "reserved DMA region from memmap=, 0 if none or not verified" },
+  { name = "resv_size",     type = "u32" },
+  { name = "flags",         type = "u32",       doc = "bit 0 fake mode, bit 1 watchdog open, bit 2 port I/O available" },
+  { name = "devices",       type = "PciDev[*]" },
+]
+
+[[command]]
+name = "CFG_RD"
+code = 0x02
+doc = "Read PCI configuration space (offset < 256, aligned to width)."
+request = [
+  { name = "bdf",    type = "u16" },
+  { name = "offset", type = "u16" },
+  { name = "width",  type = "u8" },
+]
+reply = [
+  { name = "value", type = "u32" },
+]
+
+[[command]]
+name = "CFG_WR"
+code = 0x03
+doc = "Write PCI configuration space."
+request = [
+  { name = "bdf",    type = "u16" },
+  { name = "offset", type = "u16" },
+  { name = "width",  type = "u8" },
+  { name = "value",  type = "u32" },
+]
+reply = []
+
+[[command]]
+name = "RD"
+code = 0x04
+doc = "Read physical memory (uncached)."
+request = [
+  { name = "addr",  type = "u32" },
+  { name = "width", type = "u8" },
+]
+reply = [
+  { name = "value", type = "u32" },
+]
+
+[[command]]
+name = "WR"
+code = 0x05
+doc = "Write physical memory (uncached)."
+request = [
+  { name = "addr",  type = "u32" },
+  { name = "width", type = "u8" },
+  { name = "value", type = "u32" },
+]
+reply = []
+
+[[command]]
+name = "IN"
+code = 0x06
+doc = "Read an I/O port."
+request = [
+  { name = "port",  type = "u16" },
+  { name = "width", type = "u8" },
+]
+reply = [
+  { name = "value", type = "u32" },
+]
+
+[[command]]
+name = "OUT"
+code = 0x07
+doc = "Write an I/O port."
+request = [
+  { name = "port",  type = "u16" },
+  { name = "width", type = "u8" },
+  { name = "value", type = "u32" },
+]
+reply = []
+
+[[command]]
+name = "BLK_RD"
+code = 0x08
+doc = "Read a rectangle of physical memory: rows of row_bytes, pitch bytes apart, using width-sized accesses. Reply is row_bytes * rows bytes."
+request = [
+  { name = "addr",      type = "u32" },
+  { name = "width",     type = "u8" },
+  { name = "row_bytes", type = "u32" },
+  { name = "pitch",     type = "u32" },
+  { name = "rows",      type = "u32" },
+]
+reply = [
+  { name = "data", type = "bytes[*]" },
+]
+
+[[command]]
+name = "BLK_WR"
+code = 0x09
+doc = "Write consecutive physical memory using width-sized accesses. Streamed when sent on its own."
+request = [
+  { name = "addr",  type = "u32" },
+  { name = "width", type = "u8" },
+  { name = "data",  type = "bytes[*]" },
+]
+reply = []
+
+[[command]]
+name = "POLL"
+code = 0x0A
+doc = "Read addr until (value & mask) == expect, or fail with TIMEOUT after timeout_us. Reply is the matching value."
+request = [
+  { name = "addr",       type = "u32" },
+  { name = "width",      type = "u8" },
+  { name = "mask",       type = "u32" },
+  { name = "expect",     type = "u32" },
+  { name = "timeout_us", type = "u32" },
+]
+reply = [
+  { name = "value", type = "u32" },
+]
+
+[[command]]
+name = "DELAY"
+code = 0x0B
+doc = "Wait at least us microseconds."
+request = [
+  { name = "us", type = "u32" },
+]
+reply = []
+
+[[command]]
+name = "BATCH"
+code = 0x0C
+doc = "Run concatenated commands in order; reply is their concatenated replies, stopping after the first ERROR."
+request = [
+  { name = "commands", type = "bytes[*]" },
+]
+reply = [
+  { name = "replies", type = "bytes[*]" },
+]
+
+[[command]]
+name = "REBOOT"
+code = 0x0D
+doc = "Acknowledge, close the connection, reset the machine. mode 0 = kernel restart, 1 = port 0xCF9 hard reset (0x06), 2 = port 0xCF9 full reset (0x0E). In fake mode the agent exits instead."
+request = [
+  { name = "mode", type = "u8" },
+]
+reply = []
+
+[[command]]
+name = "PING"
+code = 0x0E
+doc = "Do nothing."
+request = []
+reply = []
+
+[[command]]
+name = "ERROR"
+code = 0xFF
+doc = "Reply only: the command failed."
+reply_only = true
+request = []
+reply = [
+  { name = "code",     type = "u16" },
+  { name = "reserved", type = "u16" },
+  { name = "detail",   type = "u32" },
+]

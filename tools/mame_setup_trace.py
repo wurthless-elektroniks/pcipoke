@@ -1,0 +1,138 @@
+#!/usr/bin/env python3
+"""Turn a MAME card setup trace into a pcipoke replay table.
+
+MAME's atirage128 device (with rage128-setup-log.patch, LOG_SETUP) writes one
+"R128SETUP" line to error.log per register access. This tool keeps a window of
+them, folds the MM_INDEX/MM_DATA pairs into plain register accesses, splits
+each access into the byte lanes it used, and writes a Python module holding
+
+    OPS = [(delay_us, "w" or "r", reg, width, value), ...]
+
+reg is the register's byte offset plus the lane offset, width is 1, 2 or 4
+bytes, value is what was written or what MAME returned for a read, in that
+lane. delay_us is the emulated time since the previous access, kept only when
+it is long enough to be a deliberate wait (--min-delay).
+
+The default window runs from the first register access after the last
+"reset" line up to, but not including, the first read of GPIO_MONID (0x68),
+which is where the Mac Open Firmware driver starts DDC. Configuration space
+writes are left out: on the rig the BIOS assigns the BARs and _boot.py turns
+on decoding.
+
+    tools/mame_setup_trace.py /path/to/mame/error.log \\
+        --names /path/to/mame/src/devices/bus/pci/rage128.cpp \\
+        -o device-tests/_rage128_of_init.py
+"""
+import argparse
+import os
+import re
+import sys
+
+MM_INDEX, MM_DATA = 0x00, 0x04
+GPIO_MONID = 0x68
+LANES = {0x000000FF: (0, 1), 0x0000FF00: (1, 1), 0x00FF0000: (2, 1), 0xFF000000: (3, 1),
+         0x0000FFFF: (0, 2), 0xFFFF0000: (2, 2), 0xFFFFFFFF: (0, 4)}
+
+LANE_TEXT = {1: " byte {0}", 2: " bytes {0}-{1}", 4: ""}
+
+LINE = re.compile(r"R128SETUP (\S+) (\S+)(.*)$")
+
+
+def parse(path):
+    """[(time, kind, fields)] from the last reset on."""
+    events = []
+    with open(path, errors="replace") as f:
+        for line in f:
+            m = LINE.search(line)
+            if not m:
+                continue
+            body = m.group(3).split("#")[0].split()
+            if m.group(2) == "reset":
+                events = []
+            events.append((float(m.group(1)), m.group(2), body))
+    return events
+
+
+def register_accesses(events):
+    """Fold MM_INDEX/MM_DATA and yield (time, rw, reg, mask, data, src)."""
+    index = 0
+    for t, kind, f in events:
+        if kind not in ("mmio_r", "mmio_w", "io_r", "io_w"):
+            continue
+        offset, data, mask = int(f[0], 16), int(f[1], 16), int(f[2], 16)
+        rw = kind[-1]
+        reg = offset & 0x1FFC     # BAR2 holds the 8 KB register file twice on the real card
+        if reg == MM_INDEX:
+            if rw == "w":
+                index = (index & ~mask) | (data & mask)
+                continue
+            yield t, rw, reg, mask, data, kind
+            continue
+        if reg == MM_DATA:
+            if index & 0x80000000:
+                raise SystemExit(f"{t:.9f}: MM_DATA access to VRAM (MM_INDEX {index:#010x}) not supported")
+            reg = index & 0x7FFFFFFC
+        yield t, rw, reg, mask, data, kind
+
+
+def load_names(path):
+    names = {}
+    if path:
+        src = open(path).read()
+        for m in re.finditer(r"^\s+([A-Z][A-Z0-9_]+)\s*=\s*0x([0-9a-fA-F]+),", src, re.M):
+            names.setdefault(int(m.group(2), 16), m.group(1))
+    return names
+
+
+def main():
+    ap = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
+    ap.add_argument("log", help="MAME error.log")
+    ap.add_argument("-o", "--output", help="module to write (default: stdout)")
+    ap.add_argument("--names", help="rage128.cpp, for register names in comments")
+    ap.add_argument("--start", type=float, help="first access at or after this emulated time")
+    ap.add_argument("--until", type=float, help="stop before this emulated time (default: first GPIO_MONID read)")
+    ap.add_argument("--min-delay", type=int, default=20, help="shortest gap kept as a delay, in us (default 20)")
+    o = ap.parse_args()
+
+    names = load_names(o.names)
+    ops, lines, prev = [], [], None
+    for t, rw, reg, mask, data, src in register_accesses(parse(o.log)):
+        if o.start is not None and t < o.start:
+            continue
+        if o.until is not None and t >= o.until:
+            break
+        if o.until is None and rw == "r" and reg == GPIO_MONID:
+            break
+        if mask not in LANES:
+            raise SystemExit(f"{t:.9f}: mask {mask:#010x} isn't a byte, halfword or dword lane")
+        lane, width = LANES[mask]
+        value = (data >> (8 * lane)) & ((1 << (8 * width)) - 1)
+        delay = 0 if prev is None else int(round((t - prev) * 1e6))
+        if delay < o.min_delay:
+            delay = 0
+        prev = t
+        name = names.get(reg, "")
+        ops.append((delay, rw, reg + lane, width, value))
+        lines.append(f"    ({delay}, {rw!r}, {reg + lane:#06x}, {width}, {value:#0{2 + 2 * width}x}),"
+                     f"  # {t:.6f} {name}{LANE_TEXT[width].format(lane, lane + 1)} ({src})")
+    if not ops:
+        raise SystemExit("no register accesses in the window")
+
+    out = [f'"""Generated by tools/mame_setup_trace.py from {os.path.basename(o.log)}; do not edit.',
+           "",
+           f"{len(ops)} accesses, {sum(1 for x in ops if x[1] == 'w')} writes, "
+           f"{sum(x[0] for x in ops) / 1000:.1f} ms of delays.",
+           '(delay_us, "w"/"r", register byte offset incl. lane, width, value written or MAME\'s read)',
+           '"""',
+           "",
+           "OPS = ["] + lines + ["]", ""]
+    text = "\n".join(out)
+    if o.output:
+        open(o.output, "w").write(text)
+        print(f"{o.output}: {len(ops)} accesses", file=sys.stderr)
+    else:
+        sys.stdout.write(text)
+
+
+if __name__ == "__main__":
+    main()
