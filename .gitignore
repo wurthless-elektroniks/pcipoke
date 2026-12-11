@@ -1,6 +1,7 @@
 .DS_Store
 __pycache__/
 agent/pcipoke-agent
+agent/pcipoke-agent-fake
 private/
 results/
 harness-tests/selftest

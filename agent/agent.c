@@ -1,226 +1,47 @@
 /* pcipoke agent: a small TCP server that pokes PCI cards for a remote client.
  *
- * Runs on the test machine (i386 Linux, from a ramdisk). Freestanding: no libc,
+ * Runs on the test machine (Linux, from a ramdisk). Freestanding: no libc,
  * raw syscalls only (sys.h). The wire protocol is generated from
- * protocol.toml into proto.h.
+ * protocol.toml into proto.h. Everything machine-specific is in the
+ * platform's plat_ functions (agent.h): this file only speaks the protocol.
  *
- * Usage: pcipoke-agent [-p port] [-b] [-i ifname] [-W] [-F]
+ * Usage: pcipoke-agent [-p port] [-b] [-i ifname] [-W]
  *   -p port    TCP port (default from the protocol spec)
  *   -b         send multicast presence beacons while idle
  *   -i ifname  interface for beacons (default eth0)
  *   -W         don't open /dev/watchdog
- *   -F         fake mode: 64 MB of anonymous memory instead of /dev/mem, a fake
- *              PCI device and port space; REBOOT exits. For testing the client
- *              on any x86 Linux machine without hardware.
+ *
+ * The fake platform (PLATFORM=fake agent/build.sh -> pcipoke-agent-fake) has
+ * 64 MB of anonymous memory instead of /dev/mem, a fake PCI device and port
+ * space, and exits on REBOOT: for testing the client without hardware.
  */
-#include <stdarg.h>
-#include "sys.h"
-#include "proto.h"
+#include "agent.h"
 
 #define AGENT_VERSION 1
 
-#define WIN_SHIFT 20                    /* physical memory is mapped in 1 MB windows */
-#define WIN_SIZE (1u << WIN_SHIFT)
-#define PAGE_SIZE 4096u
-#define NWIN 16
 #define CHUNK 65536u                    /* streaming chunk for BLK_RD/BLK_WR */
 #define STALL_US 10000000ull            /* drop a client that stops mid-message for 10 s */
 #define ERR_REPLY_SIZE (PP_HEADER_SIZE + PP_ERROR_REP_SIZE)
-#define MAX_DEVS 64
-#define FAKE_MEM_SIZE (64u << 20)
-#define FAKE_RESV_BASE 0x01800000u
-#define FAKE_RESV_SIZE 0x00800000u
-#define EFAULT 14
-
-#define INSTANCE_FILE "/.pcipoke-instance"
-#define FAKE_INSTANCE_FILE "/tmp/.pcipoke-instance-fake"
-
-/* ------------------------------------------------------------ mini libc */
-
-void *memcpy(void *d, const void *s, size_t n)
-{
-    u8 *dp = d;
-    const u8 *sp = s;
-    while (n--)
-        *dp++ = *sp++;
-    return d;
-}
-
-void *memmove(void *d, const void *s, size_t n)
-{
-    u8 *dp = d;
-    const u8 *sp = s;
-    if (dp < sp) {
-        while (n--)
-            *dp++ = *sp++;
-    } else {
-        while (n--)
-            dp[n] = sp[n];
-    }
-    return d;
-}
-
-void *memset(void *d, int c, size_t n)
-{
-    u8 *dp = d;
-    while (n--)
-        *dp++ = (u8)c;
-    return d;
-}
-
-int memcmp(const void *a, const void *b, size_t n)
-{
-    const u8 *x = a, *y = b;
-    for (; n; n--, x++, y++)
-        if (*x != *y)
-            return *x - *y;
-    return 0;
-}
-
-size_t strlen(const char *s)
-{
-    size_t n = 0;
-    while (s[n])
-        n++;
-    return n;
-}
-
-static int streq(const char *a, const char *b)
-{
-    while (*a && *a == *b)
-        a++, b++;
-    return *a == *b;
-}
-
-static int startswith(const char *s, const char *prefix)
-{
-    while (*prefix)
-        if (*s++ != *prefix++)
-            return 0;
-    return 1;
-}
-
-/* ------------------------------------------------------------ logging */
-
-static char *put_u32(char *p, u32 v, unsigned base, int width)
-{
-    char tmp[12];
-    int n = 0;
-    do {
-        u32 d = v % base;
-        tmp[n++] = (char)(d < 10 ? '0' + d : 'a' + d - 10);
-        v /= base;
-    } while (v);
-    while (n < width)
-        tmp[n++] = '0';
-    while (n)
-        *p++ = tmp[--n];
-    return p;
-}
-
-enum log_level { LOG_INFO, LOG_WARN, LOG_ERROR, LOG_FATAL };
-static const char *const level_tag[] = { "[INFO] ", "[WARN] ", "[ERROR] ", "[FATAL] " };
-
-/* Format to the console (stderr). Supports %s %c %d %u %x and a zero-padded
-   width for %x/%u (e.g. %08x). */
-static void vlog(int level, const char *fmt, va_list ap)
-{
-    char buf[256];
-    char *p = buf, *end = buf + sizeof buf - 16;
-    for (const char *f = "pcipoke-agent: "; *f;)
-        *p++ = *f++;
-    for (const char *f = level_tag[level]; *f;)
-        *p++ = *f++;
-    while (*fmt && p < end) {
-        if (*fmt != '%') {
-            *p++ = *fmt++;
-            continue;
-        }
-        fmt++;
-        int width = 0;
-        while (*fmt >= '0' && *fmt <= '9')
-            width = width * 10 + (*fmt++ - '0');
-        switch (*fmt++) {
-        case 's': {
-            const char *str = va_arg(ap, const char *);
-            while (*str && p < end)
-                *p++ = *str++;
-            break;
-        }
-        case 'c':
-            *p++ = (char)va_arg(ap, int);
-            break;
-        case 'd': {
-            s32 v = va_arg(ap, s32);
-            if (v < 0) {
-                *p++ = '-';
-                v = -v;
-            }
-            p = put_u32(p, (u32)v, 10, width);
-            break;
-        }
-        case 'u':
-            p = put_u32(p, va_arg(ap, u32), 10, width);
-            break;
-        case 'x':
-            p = put_u32(p, va_arg(ap, u32), 16, width);
-            break;
-        default:
-            *p++ = '?';
-        }
-    }
-    *p++ = '\n';
-    sys_write(2, buf, (size_t)(p - buf));
-}
-
-#define DEFINE_LOG(name, level)                 \
-    static void name(const char *fmt, ...)      \
-    {                                           \
-        va_list ap;                             \
-        va_start(ap, fmt);                      \
-        vlog(level, fmt, ap);                   \
-        va_end(ap);                             \
-    }
-DEFINE_LOG(log_info, LOG_INFO)
-DEFINE_LOG(log_warn, LOG_WARN)
-DEFINE_LOG(log_error, LOG_ERROR)
-
-static void fatal(const char *fmt, ...) __attribute__((noreturn));
 
 /* ------------------------------------------------------------ state */
 
-struct window {
-    u32 base;
-    u32 size;
-    u8 *ptr;
-    u32 stamp;
-};
-
 static struct {
     /* options */
-    int fake, beacon, use_wd;
+    int beacon, use_wd;
     u16 port;
     const char *ifname;
     /* resources */
-    int memfd, wdfd, iopl_ok, beacon_fd, listen_fd;
+    int wdfd, beacon_fd, listen_fd;
     u64 last_kick;
-    struct window win[NWIN];
-    u32 win_clock;
     /* identity */
     u8 boot_id[16];
     u32 instance;
     u32 resv_base, resv_size;
-    /* fake mode */
-    u8 *fake_mem;
 } g;
-
-static u8 fake_cfg[256 * 256];          /* bus 0 only: (dev << 3 | fn) * 256 + offset */
-static u8 fake_ports[65536 + 4];
 
 static u8 reqbuf[PP_MAX_BUFFERED + 16];
 static u8 repbuf[PP_MAX_BUFFERED + 64];
 static u8 iobuf[CHUNK];
-static u8 filebuf[16384];
 
 /* ------------------------------------------------------------ watchdog */
 
@@ -238,7 +59,7 @@ static void wd_kick(void)
 /* Log a [FATAL] message, shut the agent's services down and halt. The halt
    keeps the watchdog fed so the message stays on the console instead of the
    board rebooting; fix the cause and reset the board. */
-static void fatal(const char *fmt, ...)
+void fatal(const char *fmt, ...)
 {
     va_list ap;
     va_start(ap, fmt);
@@ -248,11 +69,7 @@ static void fatal(const char *fmt, ...)
         sys_close(g.listen_fd);
     if (g.beacon_fd >= 0)
         sys_close(g.beacon_fd);
-    for (int i = 0; i < NWIN; i++)
-        if (g.win[i].ptr)
-            sys_munmap(g.win[i].ptr, g.win[i].size);
-    if (g.memfd >= 0)
-        sys_close(g.memfd);
+    plat_shutdown();
     log_info("agent halted");
     for (;;) {
         sleep_us(1000000);
@@ -262,93 +79,45 @@ static void fatal(const char *fmt, ...)
 
 /* ------------------------------------------------------------ physical memory */
 
-/* Pointer to physical address addr and the number of bytes mapped from there
-   to the end of its window (*avail). On failure returns 0 and sets *err. */
-static volatile u8 *phys_ptr(u32 addr, u32 *avail, u32 *err)
-{
-    if (g.fake) {
-        if (addr >= FAKE_MEM_SIZE) {
-            *err = EFAULT;
-            return 0;
-        }
-        *avail = FAKE_MEM_SIZE - addr;
-        return g.fake_mem + addr;
-    }
-    if (g.memfd < 0) {
-        *err = 9;                       /* EBADF: /dev/mem didn't open */
-        return 0;
-    }
-    g.win_clock++;
-    for (int i = 0; i < NWIN; i++) {
-        struct window *w = &g.win[i];
-        if (w->ptr && addr - w->base < w->size) {
-            w->stamp = g.win_clock;
-            *avail = w->size - (addr - w->base);
-            return w->ptr + (addr - w->base);
-        }
-    }
-    int victim = 0;
-    for (int i = 1; i < NWIN; i++)
-        if (!g.win[i].ptr || (g.win[victim].ptr && g.win[i].stamp < g.win[victim].stamp))
-            victim = i;
-    struct window *w = &g.win[victim];
-    if (w->ptr) {
-        sys_munmap(w->ptr, w->size);
-        w->ptr = 0;
-    }
-    /* Try a whole 1 MB window; fall back to a single page if the window spans
-       ranges the kernel won't map together. */
-    u32 base = addr & ~(WIN_SIZE - 1), size = WIN_SIZE;
-    void *p = sys_mmap2(0, size, PROT_READ | PROT_WRITE, MAP_SHARED, g.memfd, base >> 12);
-    if (IS_ERR(p)) {
-        base = addr & ~(PAGE_SIZE - 1);
-        size = PAGE_SIZE;
-        p = sys_mmap2(0, size, PROT_READ | PROT_WRITE, MAP_SHARED, g.memfd, base >> 12);
-        if (IS_ERR(p)) {
-            *err = (u32)-(long)p;
-            return 0;
-        }
-    }
-    w->base = base;
-    w->size = size;
-    w->ptr = p;
-    w->stamp = g.win_clock;
-    *avail = size - (addr - base);
-    return w->ptr + (addr - base);
-}
-
-static u32 mem_read(volatile u8 *p, u8 width)
-{
-    switch (width) {
-    case 1: return *(volatile u8 *)p;
-    case 2: return *(volatile u16 *)p;
-    default: return *(volatile u32 *)p;
-    }
-}
-
-static void mem_write(volatile u8 *p, u8 width, u32 v)
-{
-    switch (width) {
-    case 1: *(volatile u8 *)p = (u8)v; break;
-    case 2: *(volatile u16 *)p = (u16)v; break;
-    default: *(volatile u32 *)p = v; break;
-    }
-}
-
 static int width_ok(u8 w) { return w == 1 || w == 2 || w == 4; }
 
-/* Copy n bytes of physical memory at addr into dst with width-sized reads. */
+/* Move one width-sized unit between a byte buffer and a value in the CPU's
+   own byte order (what mmio_rd_raw/mmio_wr_raw use), keeping the bytes in
+   address order on either kind of CPU. */
+static void put_unit(u8 *dst, u8 width, u32 v)
+{
+    u8 b = (u8)v;
+    u16 h = (u16)v;
+    switch (width) {
+    case 1: *dst = b; break;
+    case 2: memcpy(dst, &h, 2); break;
+    default: memcpy(dst, &v, 4); break;
+    }
+}
+
+static u32 get_unit(const u8 *src, u8 width)
+{
+    u16 h;
+    u32 v;
+    switch (width) {
+    case 1: return *src;
+    case 2: memcpy(&h, src, 2); return h;
+    default: memcpy(&v, src, 4); return v;
+    }
+}
+
+/* Copy n bytes of physical memory at addr into dst with width-sized reads,
+   keeping the bytes in address order. */
 static int phys_read_block(u8 *dst, u32 addr, u32 n, u8 width, u32 *err)
 {
     while (n) {
         u32 avail;
-        volatile u8 *p = phys_ptr(addr, &avail, err);
+        volatile u8 *p = plat_phys_ptr(addr, &avail, err);
         if (!p)
             return -1;
         u32 k = n < avail ? n : avail;
         for (u32 i = 0; i < k; i += width) {
-            u32 v = mem_read(p + i, width);
-            memcpy(dst + i, &v, width);
+            put_unit(dst + i, width, mmio_rd_raw(p + i, width));
         }
         dst += k;
         addr += k;
@@ -361,14 +130,12 @@ static int phys_write_block(u32 addr, const u8 *src, u32 n, u8 width, u32 *err)
 {
     while (n) {
         u32 avail;
-        volatile u8 *p = phys_ptr(addr, &avail, err);
+        volatile u8 *p = plat_phys_ptr(addr, &avail, err);
         if (!p)
             return -1;
         u32 k = n < avail ? n : avail;
         for (u32 i = 0; i < k; i += width) {
-            u32 v = 0;
-            memcpy(&v, src + i, width);
-            mem_write(p + i, width, v);
+            mmio_wr_raw(p + i, width, get_unit(src + i, width));
         }
         src += k;
         addr += k;
@@ -377,144 +144,10 @@ static int phys_write_block(u32 addr, const u8 *src, u32 n, u8 width, u32 *err)
     return 0;
 }
 
-/* ------------------------------------------------------------ ports and config space */
-
-static u32 port_in(u16 port, u8 width)
-{
-    if (g.fake) {
-        u32 v = 0;
-        memcpy(&v, &fake_ports[port], width);
-        return v;
-    }
-    switch (width) {
-    case 1: return inb(port);
-    case 2: return inw(port);
-    default: return inl(port);
-    }
-}
-
-static void port_out(u16 port, u8 width, u32 v)
-{
-    if (g.fake) {
-        memcpy(&fake_ports[port], &v, width);
-        return;
-    }
-    switch (width) {
-    case 1: outb(port, (u8)v); break;
-    case 2: outw(port, (u16)v); break;
-    default: outl(port, v); break;
-    }
-}
-
-/* Configuration mechanism #1 (ports 0xCF8/0xCFC). */
-static u32 cfg_read(u16 bdf, u16 off, u8 width)
-{
-    if (g.fake) {
-        if (bdf >> 8)
-            return width == 4 ? 0xFFFFFFFFu : (1u << (width * 8)) - 1;
-        u32 v = 0;
-        memcpy(&v, &fake_cfg[(bdf & 0xFF) * 256 + off], width);
-        return v;
-    }
-    outl(0xCF8, 0x80000000u | ((u32)bdf << 8) | (off & 0xFC));
-    switch (width) {
-    case 1: return inb(0xCFC + (off & 3));
-    case 2: return inw(0xCFC + (off & 2));
-    default: return inl(0xCFC);
-    }
-}
-
-static void cfg_write(u16 bdf, u16 off, u8 width, u32 v)
-{
-    if (g.fake) {
-        if (!(bdf >> 8))
-            memcpy(&fake_cfg[(bdf & 0xFF) * 256 + off], &v, width);
-        return;
-    }
-    outl(0xCF8, 0x80000000u | ((u32)bdf << 8) | (off & 0xFC));
-    switch (width) {
-    case 1: outb(0xCFC + (off & 3), (u8)v); break;
-    case 2: outw(0xCFC + (off & 2), (u16)v); break;
-    default: outl(0xCFC, v); break;
-    }
-}
-
-/* ------------------------------------------------------------ text parsing */
-
-static long read_file(const char *path, u8 *buf, u32 cap)
-{
-    long fd = sys_open(path, O_RDONLY | O_CLOEXEC, 0);
-    if (IS_ERR(fd))
-        return fd;
-    u32 n = 0;
-    for (;;) {
-        long r = sys_read((int)fd, buf + n, cap - 1 - n);
-        if (r == -EINTR)
-            continue;
-        if (r <= 0)
-            break;
-        n += (u32)r;
-        if (n >= cap - 1)
-            break;
-    }
-    sys_close((int)fd);
-    buf[n] = 0;
-    return n;
-}
-
-static int hexval(char c)
-{
-    if (c >= '0' && c <= '9') return c - '0';
-    if (c >= 'a' && c <= 'f') return c - 'a' + 10;
-    if (c >= 'A' && c <= 'F') return c - 'A' + 10;
-    return -1;
-}
-
-/* Parse a hex number (optional 0x). Keeps the low 64 bits. */
-static u64 parse_hex(const char **sp)
-{
-    const char *s = *sp;
-    u64 v = 0;
-    if (s[0] == '0' && (s[1] == 'x' || s[1] == 'X'))
-        s += 2;
-    for (int d; (d = hexval(*s)) >= 0; s++)
-        v = (v << 4) | (u32)d;
-    *sp = s;
-    return v;
-}
-
-/* Parse a kernel-style number: decimal or 0x hex, optional K/M/G suffix. */
-static u64 parse_memsize(const char **sp)
-{
-    const char *s = *sp;
-    u64 v = 0;
-    if (s[0] == '0' && (s[1] == 'x' || s[1] == 'X')) {
-        v = parse_hex(&s);
-    } else {
-        while (*s >= '0' && *s <= '9')
-            v = v * 10 + (u32)(*s++ - '0');
-    }
-    switch (*s) {
-    case 'k': case 'K': v <<= 10; s++; break;
-    case 'm': case 'M': v <<= 20; s++; break;
-    case 'g': case 'G': v <<= 30; s++; break;
-    }
-    *sp = s;
-    return v;
-}
-
-static u32 parse_dec(const char *s)
-{
-    u32 v = 0;
-    while (*s >= '0' && *s <= '9')
-        v = v * 10 + (u32)(*s++ - '0');
-    return v;
-}
-
 /* ------------------------------------------------------------ startup information */
 
 /* Parse the kernel's "xxxxxxxx-xxxx-xxxx-xxxx-xxxxxxxxxxxx" boot id. */
-static int parse_boot_id(const char *text, u8 out[16])
+int parse_boot_id(const char *text, u8 out[16])
 {
     int n = 0;
     memset(out, 0, 16);
@@ -544,7 +177,7 @@ static void load_boot_id(void)
 
 static void bump_instance(void)
 {
-    const char *path = g.fake ? FAKE_INSTANCE_FILE : INSTANCE_FILE;
+    const char *path = PLAT_INSTANCE_FILE;
     u32 n = 0;
     if (read_file(path, filebuf, sizeof filebuf) > 0)
         n = parse_dec((const char *)filebuf);
@@ -557,251 +190,6 @@ static void bump_instance(void)
         sys_write((int)fd, text, (size_t)(e - text));
         sys_close((int)fd);
     }
-}
-
-/* Find memmap=SIZE$ADDR on the kernel command line and check that /proc/iomem
-   shows that range inside a top-level "reserved" entry and outside "System RAM".
-   Returns 0 and the range, or one of the RESV_ failure codes. The range is
-   reported even on failure, for the log message. */
-enum { RESV_OK = 0, RESV_NONE = -1, RESV_ABOVE_4G = -2, RESV_NOT_RESERVED = -3, RESV_OVERLAPS_RAM = -4 };
-
-static int startswith_nocase(const char *s, const char *prefix)
-{
-    for (; *prefix; s++, prefix++) {
-        char a = *s, b = *prefix;
-        if (a >= 'A' && a <= 'Z')
-            a = (char)(a + 32);
-        if (b >= 'A' && b <= 'Z')
-            b = (char)(b + 32);
-        if (a != b)
-            return 0;
-    }
-    return 1;
-}
-
-static int parse_reserved(const char *cmdline, const char *iomem, u32 *rbase, u32 *rsize)
-{
-    u64 base = 0, size = 0;
-    for (const char *s = cmdline; *s; s++) {
-        if ((s == cmdline || s[-1] == ' ') && startswith(s, "memmap=")) {
-            const char *p = s + 7;
-            u64 sz = parse_memsize(&p);
-            if (*p == '$') {
-                p++;
-                base = parse_memsize(&p);
-                size = sz;
-                break;
-            }
-        }
-    }
-    if (!size)
-        return RESV_NONE;
-    *rbase = (u32)base;
-    *rsize = (u32)size;
-    if (base + size > 0x100000000ull)
-        return RESV_ABOVE_4G;
-    int covered = 0, overlaps_ram = 0;
-    u64 last = base + size - 1;
-    for (const char *s = iomem; *s;) {
-        const char *line = s;
-        while (*s && *s != '\n')
-            s++;
-        if (*s)
-            s++;
-        if (hexval(*line) < 0)          /* nested entries are indented */
-            continue;
-        const char *p = line;
-        u64 start = parse_hex(&p);
-        if (*p++ != '-')
-            continue;
-        u64 end = parse_hex(&p);
-        if (!startswith(p, " : "))
-            continue;
-        p += 3;
-        /* "Reserved" on current kernels, "reserved" on older ones */
-        if (startswith_nocase(p, "reserved") && (p[8] == '\n' || p[8] == 0)) {
-            if (start <= base && end >= last)
-                covered = 1;
-        } else if (startswith(p, "System RAM")) {
-            if (start <= last && end >= base)
-                overlaps_ram = 1;
-        }
-    }
-    if (overlaps_ram)
-        return RESV_OVERLAPS_RAM;
-    if (!covered)
-        return RESV_NOT_RESERVED;
-    return RESV_OK;
-}
-
-static void find_reserved(void)
-{
-    static char cmdline[4096];
-    g.resv_base = g.resv_size = 0;
-    if (g.fake) {
-        g.resv_base = FAKE_RESV_BASE;
-        g.resv_size = FAKE_RESV_SIZE;
-        return;
-    }
-    if (read_file("/proc/cmdline", (u8 *)cmdline, sizeof cmdline) <= 0)
-        return;
-    if (read_file("/proc/iomem", filebuf, sizeof filebuf) <= 0)
-        filebuf[0] = 0;
-    u32 base = 0, size = 0;
-    int r = parse_reserved(cmdline, (const char *)filebuf, &base, &size);
-    switch (r) {
-    case RESV_OK:
-        g.resv_base = base;
-        g.resv_size = size;
-        break;
-    case RESV_NONE:
-        log_warn("no memmap=SIZE$ADDR on the kernel command line: no DMA region");
-        break;
-    case RESV_ABOVE_4G:
-        log_warn("memmap= region %08x+%x goes past 4 GB: no DMA region", base, size);
-        break;
-    case RESV_OVERLAPS_RAM:
-        log_warn("memmap= region %08x+%x overlaps System RAM in /proc/iomem: no DMA region", base, size);
-        break;
-    case RESV_NOT_RESERVED:
-        log_warn("memmap= region %08x+%x is not inside a Reserved entry in /proc/iomem: no DMA region",
-                 base, size);
-        break;
-    }
-}
-
-/* ------------------------------------------------------------ PCI device list */
-
-static int parse_bdf_name(const char *name, u16 *bdf)
-{
-    /* "dddd:bb:dd.f" */
-    const char *s = name;
-    if (strlen(name) != 12 || name[4] != ':' || name[7] != ':' || name[10] != '.')
-        return -1;
-    u64 domain = parse_hex(&s);
-    if (domain != 0 || *s != ':')
-        return -1;
-    s++;
-    u32 bus = (u32)parse_hex(&s);
-    s++;
-    u32 dev = (u32)parse_hex(&s);
-    s++;
-    u32 fn = (u32)parse_hex(&s);
-    if (bus > 255 || dev > 31 || fn > 7)
-        return -1;
-    *bdf = (u16)(bus << 8 | dev << 3 | fn);
-    return 0;
-}
-
-static void fill_dev_config(struct pp_pci_dev *d)
-{
-    u32 id = cfg_read(d->bdf, 0x00, 4);
-    u32 cls = cfg_read(d->bdf, 0x08, 4);
-    u32 hdr = cfg_read(d->bdf, 0x0C, 4);
-    u32 sub = cfg_read(d->bdf, 0x2C, 4);
-    d->vendor = (u16)id;
-    d->device = (u16)(id >> 16);
-    d->revision = (u8)cls;
-    d->class_code = cls >> 8;
-    d->header_type = (u8)(hdr >> 16);
-    if ((d->header_type & 0x7F) == 0) {
-        d->subsys_vendor = (u16)sub;
-        d->subsys_id = (u16)(sub >> 16);
-    }
-}
-
-/* Parse a sysfs "resource" file: one "start end flags" line per resource,
-   BAR0-5 then the expansion ROM. */
-static void parse_resources(struct pp_pci_dev *d, const char *s)
-{
-    for (int i = 0; i < 7 && *s; i++) {
-        u64 start = parse_hex(&s);
-        while (*s == ' ')
-            s++;
-        u64 end = parse_hex(&s);
-        while (*s == ' ')
-            s++;
-        u64 flags = parse_hex(&s);
-        while (*s && *s != '\n')
-            s++;
-        if (*s)
-            s++;
-        if (end > start || (start && end == start)) {
-            d->bars[i].start = (u32)start;
-            d->bars[i].size = (u32)(end - start + 1);
-        }
-        d->bars[i].flags = (u32)flags;
-    }
-}
-
-static void fill_dev_resources(struct pp_pci_dev *d, const char *name)
-{
-    char path[64];
-    char *p = path;
-    for (const char *s = "/sys/bus/pci/devices/"; *s;)
-        *p++ = *s++;
-    for (const char *s = name; *s;)
-        *p++ = *s++;
-    for (const char *s = "/resource"; *s;)
-        *p++ = *s++;
-    *p = 0;
-    if (read_file(path, filebuf, sizeof filebuf) > 0)
-        parse_resources(d, (const char *)filebuf);
-}
-
-static int list_devices(struct pp_pci_dev *devs)
-{
-    int n = 0;
-    if (g.fake) {
-        for (u32 df = 0; df < 256 && n < MAX_DEVS; df++) {
-            if ((u16)cfg_read((u16)df, 0, 2) == 0xFFFF)
-                continue;
-            memset(&devs[n], 0, sizeof devs[n]);
-            devs[n].bdf = (u16)df;
-            fill_dev_config(&devs[n]);
-            u32 bar0 = cfg_read((u16)df, 0x10, 4);
-            if (bar0 & ~0xFu) {
-                devs[n].bars[0].start = bar0 & ~0xFu;
-                devs[n].bars[0].size = 0x01000000u;
-                devs[n].bars[0].flags = 0x00002200u;
-            }
-            n++;
-        }
-        return n;
-    }
-    long fd = sys_open("/sys/bus/pci/devices", O_RDONLY | O_DIRECTORY | O_CLOEXEC, 0);
-    if (IS_ERR(fd))
-        return 0;
-    for (;;) {
-        long r = sys_getdents64((int)fd, iobuf, sizeof iobuf);
-        if (r <= 0)
-            break;
-        for (long pos = 0; pos < r;) {
-            struct linux_dirent64 *e = (struct linux_dirent64 *)(iobuf + pos);
-            pos += e->d_reclen;
-            u16 bdf;
-            if (n >= MAX_DEVS || parse_bdf_name(e->d_name, &bdf))
-                continue;
-            memset(&devs[n], 0, sizeof devs[n]);
-            devs[n].bdf = bdf;
-            if (g.iopl_ok)
-                fill_dev_config(&devs[n]);
-            fill_dev_resources(&devs[n], e->d_name);
-            n++;
-        }
-    }
-    sys_close((int)fd);
-    /* directory order is arbitrary: sort by bdf */
-    for (int i = 1; i < n; i++) {
-        struct pp_pci_dev t = devs[i];
-        int j = i;
-        while (j > 0 && devs[j - 1].bdf > t.bdf) {
-            devs[j] = devs[j - 1];
-            j--;
-        }
-        devs[j] = t;
-    }
-    return n;
 }
 
 /* ------------------------------------------------------------ command execution */
@@ -855,8 +243,9 @@ static u32 do_info(u8 *out, u32 cap)
     }
     r.resv_base = g.resv_base;
     r.resv_size = g.resv_size;
-    r.flags = (g.fake ? 1u : 0) | (g.wdfd >= 0 ? 2u : 0) | (g.iopl_ok ? 4u : 0);
-    int n = list_devices(devs);
+    r.flags = (PLAT_FAKE ? 1u : 0) | (g.wdfd >= 0 ? 2u : 0)
+            | (PLAT_HAS_PORT_IO && (plat_caps() & PLAT_CAP_PORT_IO) ? 4u : 0);
+    int n = plat_list_devices(devs, MAX_DEVS);
     u32 len = sizeof r + (u32)n * sizeof devs[0];
     if (PP_HEADER_SIZE + len + ERR_REPLY_SIZE > cap)
         return put_err(out, PP_ERR_TOO_BIG, len);
@@ -904,7 +293,7 @@ static u32 exec_cmd(u8 type, const u8 *p, u32 len, u8 *out, u32 cap, int in_batc
 {
     u32 err = 0;
 #define NEED_LEN(n) do { if (len != (n)) return put_err(out, PP_ERR_BAD_LEN, len); } while (0)
-#define NEED_IOPL() do { if (!g.iopl_ok) return put_err(out, PP_ERR_NO_IOPL, 0); } while (0)
+#define NEED_CAP(c) do { if (!(plat_caps() & (c))) return put_err(out, PP_ERR_NO_IOPL, 0); } while (0)
     switch (type) {
     case PP_CMD_INFO:
         NEED_LEN(0);
@@ -917,22 +306,32 @@ static u32 exec_cmd(u8 type, const u8 *p, u32 len, u8 *out, u32 cap, int in_batc
     case PP_CMD_CFG_RD: {
         struct pp_cfg_rd_req r;
         NEED_LEN(sizeof r);
+#if PLAT_HAS_CFG
         memcpy(&r, p, sizeof r);
-        NEED_IOPL();
+        NEED_CAP(PLAT_CAP_CFG);
         if (!width_ok(r.width) || r.offset >= 256 || (r.offset & (r.width - 1u)))
             return put_err(out, PP_ERR_BAD_ARG, 0);
-        return put_value(out, PP_CMD_CFG_RD, cfg_read(r.bdf, r.offset, r.width));
+        return put_value(out, PP_CMD_CFG_RD, plat_cfg_read(r.bdf, r.offset, r.width));
+#else
+        (void)r;
+        return put_err(out, PP_ERR_NO_IOPL, 0);
+#endif
     }
 
     case PP_CMD_CFG_WR: {
         struct pp_cfg_wr_req r;
         NEED_LEN(sizeof r);
+#if PLAT_HAS_CFG
         memcpy(&r, p, sizeof r);
-        NEED_IOPL();
+        NEED_CAP(PLAT_CAP_CFG);
         if (!width_ok(r.width) || r.offset >= 256 || (r.offset & (r.width - 1u)))
             return put_err(out, PP_ERR_BAD_ARG, 0);
-        cfg_write(r.bdf, r.offset, r.width, r.value);
+        plat_cfg_write(r.bdf, r.offset, r.width, r.value);
         return put_hdr(out, PP_CMD_CFG_WR, 0);
+#else
+        (void)r;
+        return put_err(out, PP_ERR_NO_IOPL, 0);
+#endif
     }
 
     case PP_CMD_RD: {
@@ -942,10 +341,10 @@ static u32 exec_cmd(u8 type, const u8 *p, u32 len, u8 *out, u32 cap, int in_batc
         memcpy(&r, p, sizeof r);
         if (!width_ok(r.width) || (r.addr & (r.width - 1u)))
             return put_err(out, PP_ERR_BAD_ARG, 0);
-        volatile u8 *m = phys_ptr(r.addr, &avail, &err);
+        volatile u8 *m = plat_phys_ptr(r.addr, &avail, &err);
         if (!m)
             return put_err(out, PP_ERR_MAP, err);
-        return put_value(out, PP_CMD_RD, mem_read(m, r.width));
+        return put_value(out, PP_CMD_RD, mmio_rd(m, r.width));
     }
 
     case PP_CMD_WR: {
@@ -955,32 +354,42 @@ static u32 exec_cmd(u8 type, const u8 *p, u32 len, u8 *out, u32 cap, int in_batc
         memcpy(&r, p, sizeof r);
         if (!width_ok(r.width) || (r.addr & (r.width - 1u)))
             return put_err(out, PP_ERR_BAD_ARG, 0);
-        volatile u8 *m = phys_ptr(r.addr, &avail, &err);
+        volatile u8 *m = plat_phys_ptr(r.addr, &avail, &err);
         if (!m)
             return put_err(out, PP_ERR_MAP, err);
-        mem_write(m, r.width, r.value);
+        mmio_wr(m, r.width, r.value);
         return put_hdr(out, PP_CMD_WR, 0);
     }
 
     case PP_CMD_IN: {
         struct pp_in_req r;
         NEED_LEN(sizeof r);
+#if PLAT_HAS_PORT_IO
         memcpy(&r, p, sizeof r);
-        NEED_IOPL();
+        NEED_CAP(PLAT_CAP_PORT_IO);
         if (!width_ok(r.width) || (u32)r.port + r.width > 0x10000u)
             return put_err(out, PP_ERR_BAD_ARG, 0);
-        return put_value(out, PP_CMD_IN, port_in(r.port, r.width));
+        return put_value(out, PP_CMD_IN, plat_port_in(r.port, r.width));
+#else
+        (void)r;
+        return put_err(out, PP_ERR_NO_IOPL, 0);
+#endif
     }
 
     case PP_CMD_OUT: {
         struct pp_out_req r;
         NEED_LEN(sizeof r);
+#if PLAT_HAS_PORT_IO
         memcpy(&r, p, sizeof r);
-        NEED_IOPL();
+        NEED_CAP(PLAT_CAP_PORT_IO);
         if (!width_ok(r.width) || (u32)r.port + r.width > 0x10000u)
             return put_err(out, PP_ERR_BAD_ARG, 0);
-        port_out(r.port, r.width, r.value);
+        plat_port_out(r.port, r.width, r.value);
         return put_hdr(out, PP_CMD_OUT, 0);
+#else
+        (void)r;
+        return put_err(out, PP_ERR_NO_IOPL, 0);
+#endif
     }
 
     case PP_CMD_BLK_RD: {
@@ -1022,12 +431,12 @@ static u32 exec_cmd(u8 type, const u8 *p, u32 len, u8 *out, u32 cap, int in_batc
         memcpy(&r, p, sizeof r);
         if (!width_ok(r.width) || (r.addr & (r.width - 1u)))
             return put_err(out, PP_ERR_BAD_ARG, 0);
-        volatile u8 *m = phys_ptr(r.addr, &avail, &err);
+        volatile u8 *m = plat_phys_ptr(r.addr, &avail, &err);
         if (!m)
             return put_err(out, PP_ERR_MAP, err);
         u64 start = now_us();
         for (;;) {
-            u32 v = mem_read(m, r.width);
+            u32 v = mmio_rd(m, r.width);
             if ((v & r.mask) == r.expect)
                 return put_value(out, PP_CMD_POLL, v);
             if (now_us() - start >= r.timeout_us)
@@ -1066,7 +475,7 @@ static u32 exec_cmd(u8 type, const u8 *p, u32 len, u8 *out, u32 cap, int in_batc
         return put_err(out, PP_ERR_BAD_CMD, type);
     }
 #undef NEED_LEN
-#undef NEED_IOPL
+#undef NEED_CAP
 }
 
 /* ------------------------------------------------------------ socket I/O */
@@ -1154,7 +563,7 @@ static int stream_blk_rd(int fd, const u8 *p, u32 len)
     /* Check the first row maps before committing to a reply header. */
     if (r.rows && r.row_bytes) {
         u32 avail;
-        if (!phys_ptr(r.addr, &avail, &err))
+        if (!plat_phys_ptr(r.addr, &avail, &err))
             return send_error(fd, PP_ERR_MAP, err);
     }
     u8 hdr[PP_HEADER_SIZE];
@@ -1223,30 +632,14 @@ static int do_reboot(int fd, const u8 *p, u32 len)
     if (len != sizeof r)
         return send_error(fd, PP_ERR_BAD_LEN, len);
     memcpy(&r, p, sizeof r);
-    if (r.mode > 2)
-        return send_error(fd, PP_ERR_BAD_ARG, r.mode);
-    if (r.mode && !g.iopl_ok)
-        return send_error(fd, PP_ERR_NO_IOPL, 0);
+    u16 e = plat_reboot_check(r.mode);
+    if (e)
+        return send_error(fd, e, e == PP_ERR_BAD_ARG ? r.mode : 0);
     u8 hdr[PP_HEADER_SIZE];
     send_all(fd, hdr, put_hdr(hdr, PP_CMD_REBOOT, 0));
     sys_shutdown(fd, SHUT_RDWR);
     sleep_us(200000);                   /* let the acknowledgement leave */
-    if (g.fake) {
-        log_info("REBOOT (mode %u) in fake mode: exiting", r.mode);
-        sys_exit(0);
-    }
-    log_info("REBOOT mode %u", r.mode);
-    sys_sync();
-    if (r.mode == 0) {
-        long e = sys_reboot(LINUX_REBOOT_CMD_RESTART);
-        log_error("reboot() failed: errno %u", (u32)-e);
-    } else {
-        u8 v = r.mode == 1 ? 0x06 : 0x0E;
-        outb(0xCF9, (u8)(v & ~0x04));   /* select the reset type, then trigger it */
-        outb(0xCF9, v);
-        sleep_us(1000000);
-        log_error("port 0xCF9 reset didn't happen");
-    }
+    plat_reboot(r.mode);
     return -1;
 }
 
@@ -1333,28 +726,7 @@ static void setup_beacon(void)
 
 static void usage(const char *arg)
 {
-    fatal("bad argument %s; usage: pcipoke-agent [-p port] [-b] [-i ifname] [-W] [-F]", arg);
-}
-
-static void fake_setup(void)
-{
-    void *p = sys_mmap2(0, FAKE_MEM_SIZE, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
-    if (IS_ERR(p))
-        fatal("fake mode: can't allocate %u MB", FAKE_MEM_SIZE >> 20);
-    g.fake_mem = p;
-    memset(fake_cfg, 0xFF, sizeof fake_cfg);
-    /* 00:00.0 Intel 82810E host bridge */
-    u8 *c = &fake_cfg[(0 << 3 | 0) * 256];
-    memset(c, 0, 256);
-    u32 v = 0x71208086; memcpy(c + 0x00, &v, 4);
-    v = 0x06000003;     memcpy(c + 0x08, &v, 4);
-    /* 00:0a.0 ATI RAGE II (1002:4755), BAR0 at 32 MB */
-    c = &fake_cfg[(0x0A << 3 | 0) * 256];
-    memset(c, 0, 256);
-    v = 0x47551002;     memcpy(c + 0x00, &v, 4);
-    v = 0x0300009A;     memcpy(c + 0x08, &v, 4);
-    v = 0x02000008;     memcpy(c + 0x10, &v, 4);
-    g.iopl_ok = 1;
+    fatal("bad argument %s; usage: pcipoke-agent [-p port] [-b] [-i ifname] [-W]", arg);
 }
 
 #ifndef PCIPOKE_NO_MAIN
@@ -1366,7 +738,7 @@ void start_c(long *sp)
     g.port = PP_TCP_PORT;
     g.ifname = "eth0";
     g.use_wd = 1;
-    g.memfd = g.wdfd = g.beacon_fd = g.listen_fd = -1;
+    g.wdfd = g.beacon_fd = g.listen_fd = -1;
     for (int i = 1; i < argc; i++) {
         const char *a = argv[i];
         if (streq(a, "-p") && i + 1 < argc) {
@@ -1380,40 +752,25 @@ void start_c(long *sp)
             g.beacon = 1;
         } else if (streq(a, "-W")) {
             g.use_wd = 0;
-        } else if (streq(a, "-F")) {
-            g.fake = 1;
         } else {
             usage(a);
         }
     }
 
-    if (g.fake) {
-        fake_setup();
-    } else {
-        long fd = sys_open("/dev/mem", O_RDWR | O_SYNC | O_CLOEXEC, 0);
-        if (IS_ERR(fd))
-            fatal("can't open /dev/mem (errno %u)%s", (u32)-fd,
-                  fd == -2 ? ": kernel needs CONFIG_DEVMEM" : "");
-        g.memfd = (int)fd;
-        long r = sys_iopl(3);
-        if (IS_ERR(r))
-            fatal("iopl failed (errno %u)%s", (u32)-r,
-                  r == -38 ? ": kernel needs CONFIG_X86_IOPL_IOPERM" : "");
-        g.iopl_ok = 1;
-        if (g.use_wd) {
-            fd = sys_open("/dev/watchdog", O_WRONLY | O_CLOEXEC, 0);
-            if (IS_ERR(fd)) {
-                log_warn("no watchdog (errno %u)", (u32)-fd);
-            } else {
-                g.wdfd = (int)fd;
-                g.last_kick = 0;
-                wd_kick();
-            }
+    plat_init();
+    if (g.use_wd && !PLAT_FAKE) {
+        long fd = sys_open("/dev/watchdog", O_WRONLY | O_CLOEXEC, 0);
+        if (IS_ERR(fd)) {
+            log_warn("no watchdog (errno %u)", (u32)-fd);
+        } else {
+            g.wdfd = (int)fd;
+            g.last_kick = 0;
+            wd_kick();
         }
     }
     load_boot_id();
     bump_instance();
-    find_reserved();
+    plat_dma_region(&g.resv_base, &g.resv_size);
 
     long lfd = sys_socket(AF_INET, SOCK_STREAM | SOCK_CLOEXEC, 0);
     if (IS_ERR(lfd))
@@ -1432,8 +789,9 @@ void start_c(long *sp)
     if (g.beacon)
         setup_beacon();
 
-    log_info("agent %u, protocol %u, instance %u, port %u%s%s%s", (u32)AGENT_VERSION,
-         (u32)PP_PROTO_VERSION, g.instance, (u32)g.port, g.fake ? ", FAKE MODE" : "",
+    log_info("agent %u, protocol %u, platform %s (%s), instance %u, port %u%s%s%s", (u32)AGENT_VERSION,
+         (u32)PP_PROTO_VERSION, PLAT_NAME, ARCH_NAME, g.instance, (u32)g.port,
+         PLAT_FAKE ? ", FAKE MODE" : "",
          g.wdfd >= 0 ? ", watchdog" : "", g.resv_size ? ", DMA region" : "");
     if (g.resv_size)
         log_info("DMA region %08x-%08x", g.resv_base, g.resv_base + g.resv_size - 1);
@@ -1462,14 +820,4 @@ void start_c(long *sp)
         log_info("client disconnected");
     }
 }
-
-__asm__(".globl _start\n"
-        "_start:\n"
-        "    xor %ebp, %ebp\n"
-        "    mov %esp, %eax\n"
-        "    and $-16, %esp\n"
-        "    sub $12, %esp\n"
-        "    push %eax\n"
-        "    call start_c\n"
-        "    hlt\n");
 #endif /* PCIPOKE_NO_MAIN */

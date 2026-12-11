@@ -1,9 +1,9 @@
 /* Tests for the agent's text parsers (memmap=/iomem, sysfs resource files,
- * device names, boot id). Builds the same freestanding way as the agent:
+ * device names, boot id). Builds the same freestanding way as the agent, from
+ * the agent's own sources with agent.c's start_c() left out:
  *   harness-tests/build_selftest.sh && harness-tests/selftest
  */
-#define PCIPOKE_NO_MAIN
-#include "../agent/agent.c"
+#include "../agent/agent.h"
 
 static int failures;
 
@@ -113,12 +113,3 @@ void start_c(long *sp)
     log_info("%u failure(s)", (u32)failures);
     sys_exit(failures ? 1 : 0);
 }
-
-__asm__(".globl _start\n"
-        "_start:\n"
-        "    mov %esp, %eax\n"
-        "    and $-16, %esp\n"
-        "    sub $12, %esp\n"
-        "    push %eax\n"
-        "    call start_c\n"
-        "    hlt\n");

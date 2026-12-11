@@ -1,8 +1,9 @@
 #!/usr/bin/env python3
 """Smoke test for the pcipoke agent, speaking the raw protocol.
 
-Start the agent in fake mode first (on any x86 Linux machine):
-    agent/pcipoke-agent -F -p 20561
+Start the fake-platform agent first (PLATFORM=fake agent/build.sh, on any
+x86 Linux machine):
+    agent/pcipoke-agent-fake -p 20561
 then:
     python3 harness-tests/smoke.py [host] [port]
 

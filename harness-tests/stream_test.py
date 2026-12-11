@@ -22,7 +22,7 @@ from pcipoke.runner import main  # noqa: E402
 from pcipoke.stream import READ_KINDS, read_stream  # noqa: E402
 import compare  # noqa: E402
 
-AGENT = os.path.join(ROOT, "agent", "pcipoke-agent")
+AGENT = os.path.join(ROOT, "agent", "pcipoke-agent-fake")
 failures = 0
 
 
@@ -40,7 +40,7 @@ def free_port():
 
 
 def start_agent(port):
-    proc = subprocess.Popen([AGENT, "-F", "-p", str(port)], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+    proc = subprocess.Popen([AGENT, "-p", str(port)], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
     for _ in range(50):
         try:
             socket.create_connection(("127.0.0.1", port), timeout=0.2).close()

@@ -3,7 +3,8 @@
 
     python3 harness-tests/client_test.py
 
-Needs an x86 Linux machine (the agent is an i386 binary) and agent/pcipoke-agent built.
+Needs an x86 Linux machine (the agent is an i386 binary) and agent/pcipoke-agent-fake
+built (PLATFORM=fake agent/build.sh).
 """
 import os
 import socket
@@ -17,7 +18,7 @@ sys.path.insert(0, os.path.join(ROOT, "client"))
 import pcipoke  # noqa: E402
 from pcipoke import AgentError, Rig, RigLost, parse_bdf, format_bdf, proto as P  # noqa: E402
 
-AGENT = os.path.join(ROOT, "agent", "pcipoke-agent")
+AGENT = os.path.join(ROOT, "agent", "pcipoke-agent-fake")
 failures = 0
 
 
@@ -43,7 +44,7 @@ def free_port():
 
 
 def start_agent(port, *extra):
-    proc = subprocess.Popen([AGENT, "-F", "-p", str(port), *extra],
+    proc = subprocess.Popen([AGENT, "-p", str(port), *extra],
                             stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
     for _ in range(50):
         try:
