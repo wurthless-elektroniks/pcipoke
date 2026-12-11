@@ -17,7 +17,11 @@ card (not on bus 0, where the rig's own integrated graphic chip lives):
 
 Card-specific bring-up (clocks, memory controller, captured init sequences)
 goes below, keyed on vendor/device, so that only fitted cards are touched.
+Set PCIPOKE_CARD_SETUP=0 in the environment to skip it and leave the cards at
+their power-on state (decoding is still turned on), e.g. for mach64_dump.py.
 """
+import os
+
 from pcipoke import pci
 
 
@@ -144,9 +148,128 @@ def rage128_of_init(rig, dev, card):
         print(f"    {dev.name}: readbacks differ from MAME; engine and VRAM tests will skip")
 
 
+# ---------------------------------------------------------------- RAGE II+DVD
+
+# mach64 block 0 registers (byte offsets into the I/O BAR; names as in atyfb / atiregs.h)
+M64_CLOCK_CNTL, M64_BUS_CNTL, M64_EXT_MEM_CNTL, M64_MEM_CNTL = 0x90, 0xA0, 0xAC, 0xB0
+M64_GEN_TEST_CNTL, M64_CONFIG_CNTL, M64_CONFIG_CHIP_ID, M64_CONFIG_STAT0 = 0xD0, 0xDC, 0xE0, 0xE4
+M64_MEM_ADDR_CONFIG = 0x34
+M64_REGS_IN_APERTURE = 0x7FFC00         # block 0 at the top of the 8 MB little-endian aperture
+
+# The board: four Hitachi HM5283206FP10 (256K x 32 SGRAM, 10 ns) = 4 MB, two 64-bit banks.
+# Crystal marked "14.307Z"; the BIOS assumes 14.32 MHz, so its MCLK (PLL_REF_DIV 0x21, MCLK_FB_DIV
+# 0x9A) is 66.8 MHz nominal, about 66.76 MHz if the crystal really is 14.307 MHz.
+GU_VRAM_BYTES = 4 << 20
+GU_SIZE_CODE = 0x7                      # MEM_CNTL bits 3:0 for 4 MB (BIOS and iMac FCode: 8 B, 6 9, 4 7, 2 3)
+GU_TEST_STRIDE = 0x10000
+
+
+def _gu_pattern(offset):
+    """A different dword for every 64 KB step, so aliasing (less memory than set) shows."""
+    return ((offset >> 16) * 0x9E3779B1 + 0x5A17C3E5) & 0xFFFFFFFF
+
+
+def _gu_vram_test(rig, vram, size):
+    """Write a distinct dword at every 64 KB (and the last dword), then read them all back;
+    then the same with every value inverted. Returns the offsets that didn't read back."""
+    offsets = list(range(0x100, size, GU_TEST_STRIDE)) + [size - 4]
+    bad = set()
+    for invert in (0, 0xFFFFFFFF):
+        with rig.batch() as b:
+            for o in offsets:
+                b.write(vram + o, _gu_pattern(o) ^ invert, 4)
+            reads = [(o, b.read(vram + o, 4)) for o in offsets]
+        bad |= {o for o, r in reads if r.value != _gu_pattern(o) ^ invert}
+    return sorted(bad)
+
+
+def rage2dvd_bios_init(rig, dev, card):
+    """Bring up the RAGE II+DVD from the card's own BIOS POST, captured by running the BIOS in an
+    x86 emulator (tools/mach64_bios_run.py) and converted by tools/mach64_bios_replay.py into
+    _mach64_gu_bios_init.py: PLLs (MCLK 66.8 MHz), DLL calibration, SGRAM mode set, BUS_CNTL,
+    MEM_CNTL / EXT_MEM_CNTL, CONFIG_STAT0 memory type (SGRAM), MEM_BUF_CNTL and the rest of the
+    core registers, all through the I/O BAR as the BIOS does it.
+
+    The emulated BIOS couldn't size memory (no VRAM behind it), so sizing is done here: MEM_CNTL
+    gets the 4 MB code, then each EXT_MEM_CNTL byte 3 value the BIOS tries (bit 29 clear, then
+    set) is followed by the BIOS's memory init block and a VRAM test through the aperture; the
+    first that passes is kept. card["gu_init"]["ok"] (VRAM test passed) gates tests that touch
+    VRAM or the engine. The BIOS leaves the drawing engine disabled (GEN_TEST_CNTL = 0); tests
+    that use it must reset and enable it themselves (GEN_TEST_CNTL bit 8).
+
+    Left out: the BIOS's VGA mode set, palette, DDC and its config-space write of the subsystem
+    ID (0x4C)."""
+    init = _load_sibling("_mach64_gu_bios_init")
+    io, ap = dev.bar(1), dev.bar(0)
+    if not (io.assigned and io.is_io):
+        raise RuntimeError(f"{dev.name}: BAR1 (I/O) isn't assigned")
+    if not (ap.assigned and ap.is_mem and ap.size > M64_REGS_IN_APERTURE):
+        raise RuntimeError(f"{dev.name}: BAR0 (aperture) isn't assigned")
+    chip = rig.io_read(io.start + M64_CONFIG_CHIP_ID, 4)
+    if chip & 0xFFFF != dev.device:
+        raise RuntimeError(f"{dev.name}: CONFIG_CHIP_ID reads {chip:#010x} through BAR1; the I/O BAR isn't decoding")
+
+    def replay(ops):
+        with rig.batch() as b:
+            for delay, off, width, value in ops:
+                if delay:
+                    b.delay(delay)
+                b.io_write(io.start + off, value, width)
+
+    replay(init.PRE)
+    tries = []
+    chosen = None
+    for byte3 in init.EXT_MEM_CNTL_BYTE3_TRIES:
+        replay([(0, M64_MEM_CNTL, 1, init.MEM_CNTL_BYTE0_HIGH | GU_SIZE_CODE),
+                (0, M64_EXT_MEM_CNTL + 3, 1, byte3)] + init.MEM_INIT)
+        bad = _gu_vram_test(rig, ap.start, GU_VRAM_BYTES)
+        tries.append({"ext_mem_cntl_byte3": byte3, "bad_offsets": [hex(o) for o in bad[:16]], "bad": len(bad)})
+        if not bad:
+            chosen = byte3
+            break
+    replay(init.POST)
+
+    # Read back what matters, with the write enable clear for the PLLs
+    with rig.batch() as b:
+        regs = {name: b.io_read(io.start + off, 4) for name, off in (
+            ("BUS_CNTL", M64_BUS_CNTL), ("MEM_ADDR_CONFIG", M64_MEM_ADDR_CONFIG), ("EXT_MEM_CNTL", M64_EXT_MEM_CNTL),
+            ("MEM_CNTL", M64_MEM_CNTL), ("GEN_TEST_CNTL", M64_GEN_TEST_CNTL), ("CONFIG_CNTL", M64_CONFIG_CNTL),
+            ("CONFIG_STAT0", M64_CONFIG_STAT0))}
+        plls = []
+        for index in range(16):
+            b.io_write(io.start + M64_CLOCK_CNTL + 1, index << 2, 1)
+            plls.append(b.io_read(io.start + M64_CLOCK_CNTL + 2, 1))
+        b.io_write(io.start + M64_CLOCK_CNTL + 1, 0, 1)
+    regs = {k: r.value for k, r in regs.items()}
+    plls = [r.value for r in plls]
+    # What the emulated BIOS left (MEM_CNTL with the 4 MB code, EXT_MEM_CNTL byte 3 as chosen), except
+    # GEN_TEST_CNTL bit 3: read-only on the card (1 at power-on and after writing 0; run 20261210-133053).
+    # First run on the card (same run): 4 MB passed with EXT_MEM_CNTL byte 3 = 0x05 (bit 29 clear).
+    expected = {"BUS_CNTL": 0x73330040, "MEM_ADDR_CONFIG": 0x31, "MEM_CNTL": 0x104211B0 | GU_SIZE_CODE,
+                "GEN_TEST_CNTL": 0x8, "CONFIG_STAT0": 0x15,         # GEN_TEST_CNTL bit 3 reads 1 whatever is written
+                "EXT_MEM_CNTL": ((chosen or 0) << 24) | 0x010001}
+    expected_pll = [0xAD, 0xD5, 0x21, 0x14, 0x9A, 0x03, 0xFB, 0xE8, 0xC4, 0x00, 0x00, 0xE1, 0xA6, 0x1B, 0x00, 0x00]
+    card["gu_init"] = {"ok": chosen is not None, "ext_mem_cntl_byte3": chosen, "tries": tries,
+                       "regs": regs, "pll": plls, "expected": expected, "expected_pll": expected_pll}
+
+    print(f"    {dev.name}: RAGE II+DVD BIOS init replayed ({len(init.PRE)}+{len(init.MEM_INIT)}+{len(init.POST)} writes)")
+    for t in tries:
+        print(f"      4 MB, EXT_MEM_CNTL byte 3 {t['ext_mem_cntl_byte3']:#04x}: "
+              + ("VRAM test passed" if not t["bad"] else f"{t['bad']} offsets wrong, first {t['bad_offsets'][:4]}"))
+    for name, value in regs.items():
+        if name in expected and value != expected[name]:
+            print(f"      {name:16} {value:#010x}, the emulated BIOS left {expected[name]:#010x}")
+    for i, (got, want) in enumerate(zip(plls, expected_pll)):
+        if got != want:
+            print(f"      PLL[{i:#04x}]       {got:#04x}, the emulated BIOS left {want:#04x}")
+    if chosen is None:
+        print(f"    {dev.name}: VRAM test failed with every setting; engine and VRAM tests will skip")
+
+
 # Card-specific bring-up, run after the generic part: {(vendor, device): function(rig, dev, card_state)}
 CARD_SETUP = {
     (0x1002, 0x5245): rage128_of_init,      # Rage 128 GL PCI ("RE"), Apple OEM card
+    (0x1002, 0x4755): rage2dvd_bios_init,   # RAGE II+DVD (mach64 GU), PC card, ATI BIOS 113-40110-100
 }
 
 
@@ -157,6 +280,8 @@ def boot(rig, state):
     for dev in cards:
         card = generic_card_setup(rig, dev)
         extra = CARD_SETUP.get((dev.vendor, dev.device))
-        if extra:
+        if extra and os.environ.get("PCIPOKE_CARD_SETUP", "1") == "0":
+            print(f"    {dev.name}: card setup skipped (PCIPOKE_CARD_SETUP=0)")
+        elif extra:
             extra(rig, dev, card)
         state[dev.name] = card

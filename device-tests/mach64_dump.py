@@ -13,13 +13,15 @@ compared with the iMac's sequence before anything is written:
   mach64_dump_aperture   the same core registers through the memory aperture
                          (BAR0 + 0x7FFC00), next to the I/O values
 
-Run with the rig's BIOS on onboard video (the usual setup), this shows the card's
-power-on state. If the BIOS is switched for one boot to initialise the add-in card
-(PCI video first), the card's own BIOS will have run, and the same dump shows
-the values a PC II+DVD board actually uses: memory type, MEM_CNTL /
-EXT_MEM_CNTL timings, PLLs. In that setup _boot.py will refuse to run (the bridge
-in front of the card then forwards VGA), so use --no-boot; the BIOS will
-already have turned on the card's decoding.
+What state it shows depends on how the run starts:
+  - normally, _boot.py has already brought the RAGE II+DVD up from its captured
+    BIOS init, so the dump shows the initialised card;
+  - with PCIPOKE_CARD_SETUP=0 in the environment (and the rig freshly reset),
+    _boot.py only turns decoding on, and the dump shows the power-on state;
+  - with the rig's BIOS switched for one boot to initialise the add-in card (PCI
+    video first), the card's own BIOS has run. _boot.py then refuses to run (the
+    bridge in front of the card forwards VGA), so use --no-boot; the BIOS will
+    already have turned on the card's decoding.
 
 Everything is logged with t.result() (results.jsonl, files/); nothing is judged.
 A case fails only if it can't run.
