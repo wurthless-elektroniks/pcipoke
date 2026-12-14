@@ -352,7 +352,9 @@ class Rage128:
         R128EngineInit: DEFAULT_OFFSET/PITCH (pitch in units of 8 pixels),
         default and main scissors wide open, aux scissors and colour compare
         off, write mask all ones, left-to-right/top-to-bottom, solid PATCOPY
-        GMC for the datatype (which loads the defaults), Bresenham registers
+        GMC for the datatype (which loads the defaults; DST_PITCH written 0
+        first, since its bits 18:17 multiply the destination pitch and only a
+        DST_PITCH write changes them), Bresenham registers
         zero, brush and source colours white on black."""
         return [
             (DEFAULT_OFFSET, offset),
@@ -363,6 +365,7 @@ class Rage128:
             (SC_BOTTOM_RIGHT, DEFAULT_SC_MAX),
             (CLR_CMP_CNTL, 0),
             (CLR_CMP_MASK, 0xFFFFFFFF),
+            (DST_PITCH, 0),     # clears bits 18:17 (pitch multiplier), which nothing else touches
             (DP_GUI_MASTER_CNTL, gmc(dst_datatype)),
             (DP_DATATYPE, dp_datatype(dst_datatype)),
             (DST_BRES_ERR, 0),

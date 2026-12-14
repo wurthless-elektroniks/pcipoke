@@ -36,12 +36,11 @@ Found on the card (run 20261209-125506), all as MAME has it unless noted:
     colour and mono alike (runs 20261209-125506, -131049, -131705): data that
     ends partway through a unit leaves the engine waiting for the rest, even
     when the rectangle has all the pixels it needs (4, 12, 16, 48, 52 and 104
-    dwords completed; 5, 6, 9, 21, 39 and 65 hung). It starts drawing only
-    once 8 dwords (the ring) are in or all of the rectangle's data is: a mono
-    transfer of 6 of its 12 dwords drew nothing at all (twice), where 9 of 9
-    drew 8 and 6 of 6 drew 4. That start rule is the least certain part
-    (no colour transfer has yet stopped short of 8 dwords and of its total;
-    r128_host_stream's start-* cases test it);
+    dwords completed; 5, 6, 9, 21, 39 and 65 hung). Mono data starts drawing
+    only once 8 dwords (the ring) are in or all of the rectangle's data is: a
+    mono transfer of 6 of its 12 dwords drew nothing at all (three times),
+    where 9 of 9 drew 8. Colour data doesn't wait: 6 of 20 dwords drew the
+    first 4 (run 20261214-135247), 6 of 6 drew 4;
   - a GUI soft reset clears a waiting engine. When the engine had stopped
     partway through a row it loses the aligned 16-byte block of VRAM holding
     the last pixel drawn (a pixel cache line not yet written back,
@@ -133,23 +132,24 @@ class HostRing:
 
 class HostModel:
     """The card's host data walker on a Surface. feed() takes one dword, end()
-    is HOST_DATA_LAST. Drawing starts once 8 dwords or all the rectangle's
-    data are in, then goes in whole 4-dword units (counted from the
-    transfer's start); HOST_DATA_LAST draws whatever is waiting, then goes
-    round the ring until the rectangle is done. After the data, busy tells
+    is HOST_DATA_LAST. Drawing goes in whole 4-dword units (counted from the
+    transfer's start; mono data only once 8 dwords or all the rectangle's
+    data are in, colour at once); HOST_DATA_LAST draws whatever is waiting,
+    then goes round the ring until the rectangle is done. After the data, busy tells
     whether the engine is still waiting (data left over in a partial unit, or
     the rectangle not done); soft_reset() is what a GUI soft reset then
     loses. dst_y is DST_Y (never moves)."""
 
     def __init__(self, surface, x, y, w, h, direction=LTR | TTB, rop=R.ROP_SRCCOPY, pat=0,
                  mono=False, transparent=False, lsb_first=False, byte_aligned=False, swap=False,
-                 fg=0xFFFFFFFF, bg=0, clip=None, write_mask=0xFFFFFFFF, ring=None):
+                 fg=0xFFFFFFFF, bg=0, clip=None, write_mask=0xFFFFFFFF, ring=None, swap_mode=None):
         self.s = surface
         self.x0, self.y0, self.w, self.h = x, y, w, h
         self.xs = 1 if direction & LTR else -1
         self.ys = 1 if direction & TTB else -1
         self.rop, self.pat, self.mono, self.transparent = rop, pat, mono, transparent
         self.lsb, self.byte_aligned, self.swap, self.fg, self.bg = lsb_first, byte_aligned, swap, fg, bg
+        self.swap_mode = swap_mode      # aperture_swap() mode for swap; None: by depth
         self.clip = clip or (0, 0, 0x1FFF, 0x1FFF)       # left, top, right, bottom, inclusive
         self.wmask = write_mask
         self.ring = ring if ring is not None else HostRing()
@@ -211,7 +211,7 @@ class HostModel:
         self.ring.slots[self.pos & 7] = self._stored(data)
         self.pos += 1
         self.pending.append(data)
-        if not self.started and (self.pos >= 8 or self.pos >= self.need):
+        if not self.started and (not self.mono or self.pos >= 8 or self.pos >= self.need):
             self.started = True                         # see the module docstring
         while self.started and len(self.pending) >= 4:
             for d in self.pending[:4]:
@@ -246,7 +246,8 @@ class HostModel:
                         break
             return
         if self.swap:
-            data = R.aperture_swap(data, {2: 1, 4: 2}.get(bpp, 0))
+            mode = {2: 1, 4: 2}.get(bpp, 0) if self.swap_mode is None else self.swap_mode
+            data = R.aperture_swap(data, mode)
         if bpp == 1:
             for i in range(4):
                 self._pixel((data >> (8 * i)) & 0xFF)
@@ -693,9 +694,9 @@ def r128_host_stream(t, case):
                   bpp 4x3 (5 and 6 dwords hang: the unit counts dwords)
       start-MofN  M of a rectangle's N dwords, no HOST_DATA_LAST (32 bpp: 4
                   pixels wide, or N wide for N not a multiple of 4; mono: 32
-                  wide): drawing is expected to start only with 8 dwords in or
-                  all N (6of20 and 6of12 draw nothing, 8of20 draws 8 and
-                  waits, 5of5 draws 4 and waits)
+                  wide): mono starts only with 8 dwords in or all N (6of12
+                  draws nothing, 5of5 draws 4 and waits), colour at once in
+                  4-dword units (6of20 draws 4 and waits, 8of20 draws 8)
       extra       the data needed, 3 more dwords, then HOST_DATA_LAST: the
                   extra is dropped, nothing outside the rectangle changes
       short-last  about half the data (at least 8 dwords), the last to
@@ -781,7 +782,7 @@ PITCH_24_UNITS = 24                     # 8-byte units: 192 bytes, 64 pixels
 
 
 def _cases_24(t):
-    return ["fill-0", "fill-1", "host-even", "host-odd", "host-1x1"]
+    return ["fill-0", "fill-1", "host-even", "host-odd", "host-1x1", "host-endian", "mono-msb", "mono-lsb-la"]
 
 
 @test(requires=RAGE128_GL, cases=_cases_24, seed=1)
@@ -793,7 +794,13 @@ def r128_host_24bpp(t, case):
       host-*    SRCCOPY from colour host data as a byte stream, 3 bytes a
                 pixel, a width of 4 pixels (3 dwords a row) or an odd one, or
                 one pixel. A card taking 24 bpp host data as 4 bytes a pixel
-                would want more data: the idle wait then times out."""
+                would want more data: the idle wait then times out.
+      host-endian  colour host data with HOST_BIG_ENDIAN_EN (DP_DATATYPE bit
+                29): MAME does nothing at 24 bpp (untested; 16 and 32 bpp
+                swap within each pixel); "fits" logs none / halfword swap /
+                whole-dword reversal
+      mono-*    mono host data expanded at 24 bpp: MSB first FG/BG, or LSB
+                first leave-alone (step 1g follow-up, 2026-12-14)"""
     card = R.card_for(t)
     rng = t.rng
     dtype, bpp = R.DATATYPE_RGB888, 3
@@ -819,18 +826,54 @@ def r128_host_24bpp(t, case):
                 surface.set(xx, yy, colour)
         R.check_pixels(t, surface, actual, dict(rect=(x, y, w, h), colour=colour), (x, y, x + w - 1, y + h - 1))
         return
-    w = 1 if kind[1] == "1x1" else rng.randrange(2, 8) * 4 if kind[1] == "even" else rng.randrange(2, 12) * 4 + 1
+    if kind[0] == "mono":
+        lsb, la = "lsb" in kind, "la" in kind
+        w, h = rng.randrange(20, 50), rng.randrange(3, 10)
+        x, y = _random_rect(rng, w, h)
+        fg, bg = R.random_colour(rng, bpp), R.random_colour(rng, bpp)
+        sdt = R.SRC_DATATYPE_MONO_FG_LA if la else R.SRC_DATATYPE_MONO_FG_BG
+        need = host_dwords_needed(w, h, bpp, True, False)
+        dwords = [rng.getrandbits(32) for _ in range(need)]
+        model = HostModel(surface, x, y, w, h, mono=True, transparent=la, lsb_first=lsb, fg=fg, bg=bg)
+        for d in dwords:
+            model.feed(d)
+        model.end()
+        flags = R.GMC_DEFAULT_FLAGS | (R.GMC_BYTE_PIX_ORDER if lsb else 0)
+        writes = host_writes(dtype, x, y, w, h, src_datatype=sdt, gmc_flags=flags, fg=fg, bg=bg)
+        actual, stuck, dst_x, dst_y, cleared = host_draw(t, card, dtype, PITCH_24_UNITS, prefill,
+                                                         [(writes, dwords, "data0", True)], image=image)
+        inputs = dict(rect=(x, y, w, h), dwords=need, lsb=lsb, la=la)
+        R.check_pixels(t, surface, actual, inputs, (x, y, x + w - 1, y + h - 1))
+        check_end(t, model, stuck, dst_x, dst_y, x, inputs, cleared=cleared)
+        return
+    endian = kind[1] == "endian"
+    w = 1 if kind[1] == "1x1" else rng.randrange(2, 8) * 4 if kind[1] in ("even", "endian") else \
+        rng.randrange(2, 12) * 4 + 1
     h = 1 if kind[1] == "1x1" else rng.randrange(3, 10)
     x, y = _random_rect(rng, w, h)
     need = host_dwords_needed(w, h, bpp, False, False)
     dwords = [rng.getrandbits(32) for _ in range(need)]
-    model = HostModel(surface, x, y, w, h)
-    for d in dwords:
-        model.feed(d)
-    model.end()
+
+    def run_model(s, mode):
+        m = HostModel(s, x, y, w, h, swap=endian, swap_mode=mode)
+        for d in dwords:
+            m.feed(d)
+        m.end()
+        return m
+
+    model = run_model(surface, 0)
+    extra = dict(dp_datatype_bits=R.HOST_BIG_ENDIAN_EN) if endian else {}
     actual, stuck, dst_x, dst_y, cleared = host_draw(t, card, dtype, PITCH_24_UNITS, prefill,
-                                                     [(host_writes(dtype, x, y, w, h), dwords, "data0", True)],
-                                                     image=image)
-    inputs = dict(rect=(x, y, w, h), dwords=need)
+                                                     [(host_writes(dtype, x, y, w, h, **extra), dwords, "data0",
+                                                       True)], image=image)
+    if endian:
+        fits = []
+        for name, mode in (("none", 0), ("halfword swap", 1), ("dword reversal", 2)):
+            s = R.Surface(prefill, pitch, bpp)
+            run_model(s, mode)
+            if bytes(s.data) == actual:
+                fits.append(name)
+        t.result("fits", fits)
+    inputs = dict(rect=(x, y, w, h), dwords=need, endian=endian)
     R.check_pixels(t, surface, actual, inputs, (x, y, x + w - 1, y + h - 1))
     check_end(t, model, stuck, dst_x, dst_y, x, inputs, cleared=cleared)
