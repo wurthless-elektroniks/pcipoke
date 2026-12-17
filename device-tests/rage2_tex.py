@@ -152,7 +152,7 @@ PALETTE = {
 }
 
 
-@test(requires=M.RAGE2DVD, cases=list(PALETTE))
+@test(requires=M.RAGE2, cases=list(PALETTE))
 def rage2_tex_palette(t, case):
     """16 x 16 CL8, texel 16v + u, 4 x 4 pixels a texel on a 64 x 64 trapezoid."""
     texel = MAP >> 4
@@ -189,7 +189,7 @@ ADDR_CASES = [f"{c}:32x32" for c in ADDR] + ["s_step_0.3_from_0:32x8", "s_step_0
                                               "wrap:8x32"]
 
 
-@test(requires=M.RAGE2DVD, cases=ADDR_CASES)
+@test(requires=M.RAGE2, cases=ADDR_CASES)
 def rage2_tex_addr(t, case):
     """ARGB1555, texel u << 10 | v << 5; 64 x 32 pixels."""
     name, shape = case.split(":")
@@ -231,7 +231,7 @@ MIP.update({
 })
 
 
-@test(requires=M.RAGE2DVD, cases=list(MIP))
+@test(requires=M.RAGE2, cases=list(MIP))
 def rage2_tex_mip(t, case):
     """64 x 64 chain, 7 levels; point sampling, mip maps on; 64 x 32 pixels."""
     ups, offsets = _mip_uploads()
@@ -263,7 +263,7 @@ LOD = {
 }
 
 
-@test(requires=M.RAGE2DVD, cases=list(LOD))
+@test(requires=M.RAGE2, cases=list(LOD))
 def rage2_tex_lod(t, case):
     """64 x 64 chain as rage2_tex_mip, 64 x 32 pixels."""
     ups, offsets = _mip_uploads()
@@ -290,7 +290,7 @@ DAC = {
 }
 
 
-@test(requires=M.RAGE2DVD, cases=list(DAC))
+@test(requires=M.RAGE2, cases=list(DAC))
 def rage2_tex_dac(t, case):
     """16 x 16 CL8 gradient (texel 16v + u), 4 x 4 pixels a texel, palette loaded through the DAC ports."""
     texel = MAP >> 4
@@ -377,7 +377,7 @@ CL8 = {
 }
 
 
-@test(requires=M.RAGE2DVD, cases=list(CL8))
+@test(requires=M.RAGE2, cases=list(CL8))
 def rage2_tex_cl8(t, case):
     """CL8 texels: which TEX_k_OFF the card reads, and whether sampling works when every one points at it."""
     _cl8_case(t, **CL8[case])
@@ -412,7 +412,7 @@ MACPAL = {
 }
 
 
-@test(requires=M.RAGE2DVD, cases=list(MACPAL))
+@test(requires=M.RAGE2, cases=list(MACPAL))
 def rage2_tex_macpal(t, case):
     """16 x 16 CL8 gradient, 4 x 4 pixels a texel; palette and DAC_CNTL as the Mac driver handles them."""
     how = MACPAL[case]
@@ -539,7 +539,7 @@ FILT = {
 MARKER = 0x00FF00FF
 
 
-@test(requires=M.RAGE2DVD, cases=list(FILT))
+@test(requires=M.RAGE2, cases=list(FILT))
 def rage2_tex_filter(t, case):
     """32 x 32 parity checker (see above); 256 pixels wide."""
     c = FILT[case]
@@ -580,7 +580,7 @@ MIPBLEND.update({
 })
 
 
-@test(requires=M.RAGE2DVD, cases=list(MIPBLEND))
+@test(requires=M.RAGE2, cases=list(MIPBLEND))
 def rage2_tex_mipblend(t, case):
     """Flat-coloured 7-level chain, the step rising along the row; mip maps on; 256 x 4 pixels. The
     alpha cases use white levels (green still 4L), so red after the blend is T(255, alpha)."""
@@ -633,7 +633,7 @@ STODD = {
 }
 
 
-@test(requires=M.RAGE2DVD, cases=list(STODD))
+@test(requires=M.RAGE2, cases=list(STODD))
 def rage2_tex_st(t, case):
     """S/T with low bits set in one place at a time; 64 x 64 (bilinear: 256 x 256)."""
     c = STODD[case]

@@ -227,8 +227,9 @@ def main():
     for t in load_tests([os.path.join(ROOT, "device-tests", "mach64_dump.py")]):
         r3.run_test(t)
     r3.close()
-    check(sum(v["skip"] for v in r3.summary.values()) == 5 and not os.path.exists(os.path.join(out3, "results.jsonl")),
-          "no card: five skips, no results file")
+    # requires= skips a whole test once, so the two-case register dump counts one skip: four in all
+    check(sum(v["skip"] for v in r3.summary.values()) == 4 and not os.path.exists(os.path.join(out3, "results.jsonl")),
+          "no card: four skips (one per test), no results file")
 
     print(f"\n{failures} failure(s)")
     return 1 if failures else 0

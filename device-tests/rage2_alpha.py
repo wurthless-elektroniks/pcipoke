@@ -165,7 +165,7 @@ def _case(t, fmt, bg, cntl, texel=None):
 DST = [f"{fmt}_{bg}_{mode}" for fmt in FORMATS for bg in ("clear", "set") for mode in MODES]
 
 
-@test(requires=M.RAGE2DVD, cases=DST)
+@test(requires=M.RAGE2, cases=DST)
 def rage2_alpha_dst(t, case):
     """Shaded rows over a background with alpha clear or set; see the module docstring."""
     fmt, bg, mode = case.split("_", 2)
@@ -175,7 +175,7 @@ def rage2_alpha_dst(t, case):
 TEX = [f"{mode}_{a}_{bg}" for mode in TEX_MODES for a in TEXEL for bg in ("clear", "set")]
 
 
-@test(requires=M.RAGE2DVD, cases=TEX)
+@test(requires=M.RAGE2, cases=TEX)
 def rage2_alpha_tex(t, case):
     """Textured rows (a uniform texture, so S/T 0 is enough) over an ARGB1555 background."""
     mode, a, bg = case.rsplit("_", 2)

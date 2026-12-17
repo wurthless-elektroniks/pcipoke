@@ -115,7 +115,7 @@ def main():
     struct.pack_into("<H", rig.vram, 0x101000 + (30 * 640 + 40) * 2, 0x001F)
     res = tempfile.mkdtemp()
     runner = Runner(rig, res, out=open(os.devnull, "w"))
-    runner.boot_state = {rig.info.devices[0].name: {"gu_init": {"ok": True}}}
+    runner.boot_state = {rig.info.devices[0].name: {"gu_init": {"ok": True, "vram_bytes": 4 << 20}}}
     runner.booted_for = runner._boot_key(rig.info)
     tests = load_tests([os.path.join(ROOT, "device-tests", "rage2_macrun.py")])
     check([t.name for t in tests] == ["rage2_engine_fill", "macrun_geom"], "tests: canary, then one per group")

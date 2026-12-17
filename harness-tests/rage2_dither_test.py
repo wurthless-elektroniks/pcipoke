@@ -32,7 +32,7 @@ def main():
     rig = ft.Rig(rt.Model3D())
     res = tempfile.mkdtemp()
     runner = Runner(rig, res, out=open(os.devnull, "w"))
-    runner.boot_state = {rig.info.devices[0].name: {"gu_init": {"ok": True}}}
+    runner.boot_state = {rig.info.devices[0].name: {"gu_init": {"ok": True, "vram_bytes": 4 << 20}}}
     runner.booted_for = runner._boot_key(rig.info)
     for t in load_tests([os.path.join(ROOT, "device-tests", "rage2_dither.py")]):
         runner.run_test(t)

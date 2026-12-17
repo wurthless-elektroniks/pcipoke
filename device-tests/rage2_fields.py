@@ -104,7 +104,7 @@ def _snapshot(card, w):
     return {n: w.b.read(card.regs + off) for n, off in SNAPSHOT.items()}
 
 
-@test(requires=M.RAGE2DVD, cases=list(WRITTEN))
+@test(requires=M.RAGE2, cases=list(WRITTEN))
 def rage2_field_readback(t, case):
     """Zero the coordinate and scissor registers (and the one under test), then write each pattern to
     it, reading SNAPSHOT after each write. Logs the snapshots: stored bits, aliases, sign extension."""
@@ -143,7 +143,7 @@ FLAG_POSITIONS = [("inside", 150, 150), ("left", 50, 150), ("right", 250, 150), 
                   ("below_by_1", 150, 200)]
 
 
-@test(requires=M.RAGE2DVD)
+@test(requires=M.RAGE2)
 def rage2_gui_stat_flags(t):
     """Scissor 100..199 both ways; DST_Y_X moved to each position (no draw), FIFO drained, GUI_STAT
     read as a dword, both words and all four bytes. Then the same with the engine's DST moved by a
@@ -219,7 +219,7 @@ SWEEPS = {
 }
 
 
-@test(requires=M.RAGE2DVD, cases=list(SWEEPS))
+@test(requires=M.RAGE2, cases=list(SWEEPS))
 def rage2_scissor_compare(t, case):
     """For every (DST value, scissor value) pair: write both, drain, read GUI_STAT. No draws. Logs the
     matrix (rows: DST values, columns: scissor values); meaningful only if rage2_gui_stat_flags shows
@@ -323,7 +323,7 @@ def _scissor_test(engine):
         _draw(t, engine, 0, 0, 16, 16, sc_lr, sc_tb, case=case)
     run.__doc__ = (f"A 16 x 16 rectangle at (0, 0) through the {engine} engine under each scissor case; "
                    "logs what was drawn.")
-    test(run, requires=M.RAGE2DVD, cases=list(SCISSORS), name=f"rage2_scissor_{engine}")
+    test(run, requires=M.RAGE2, cases=list(SCISSORS), name=f"rage2_scissor_{engine}")
 
 
 # Coordinate cases: (x, y, width, height, SC_LEFT_RIGHT, SC_TOP_BOTTOM), raw fields.
@@ -353,7 +353,7 @@ def _coord_test(engine):
         x, y, w, h, sc_lr, sc_tb = COORDS[case]
         _draw(t, engine, x, y, w, h, sc_lr, sc_tb, case=case)
     run.__doc__ = f"Rectangles through the {engine} engine at coordinates past the field widths."
-    test(run, requires=M.RAGE2DVD, cases=cases, name=f"rage2_coord_{engine}")
+    test(run, requires=M.RAGE2, cases=cases, name=f"rage2_coord_{engine}")
 
 
 def _via_x_y(t):
@@ -393,7 +393,7 @@ for _engine in ("2d", "3d", "scaler"):
 TRAILS = [0x0010, 0x003F, 0x0FFF, 0x1000, 0x1010, 0x1FF0, 0x2010, 0x3FF0, 0x4010]
 
 
-@test(requires=M.RAGE2DVD, cases=[f"trail_{v:04x}" for v in TRAILS] + ["keep"])
+@test(requires=M.RAGE2, cases=[f"trail_{v:04x}" for v in TRAILS] + ["keep"])
 def rage2_trail_x(t, case):
     """3D trapezoids from lead X 0 to TRAIL_X (DST_BRES_LNTH 30:16 with bit 31 set), rows 2..5,
     scissor 0..63 x 0..15. "keep": rows 2..3 to TRAIL_X 0x10, then rows 6..7 with bit 31 clear and

@@ -56,6 +56,17 @@ from .stream import Recorder
 from .testing import CRASH, ERROR, FAIL, HANG, OUTCOMES, PASS, SKIP, Context, SkipCase
 
 
+def describe_requires(requires):
+    """A requires= filter as text: IDs in hex, a collection of IDs as a|b."""
+    def one(v):
+        if isinstance(v, int):
+            return f"{v:#x}"
+        if isinstance(v, (list, tuple, set, frozenset)):
+            return "|".join(f"{x:#x}" if isinstance(x, int) else str(x) for x in v)
+        return str(v)
+    return ", ".join(f"{k}={one(v)}" for k, v in requires.items())
+
+
 def load_tests(paths):
     """Import test files (or every *.py in directories) and return their TestDefs."""
     files = []
@@ -289,8 +300,7 @@ class Runner:
         if testdef.requires:
             t.devices = self.rig.info.find(**testdef.requires)
             if not t.devices:
-                req = ", ".join(f"{k}={v:#x}" if isinstance(v, int) else f"{k}={v}"
-                                for k, v in testdef.requires.items())
+                req = describe_requires(testdef.requires)
                 counts[SKIP] = 1
                 self.say(f"{testdef.name:<32} skip (no device with {req})")
                 return counts
@@ -409,7 +419,7 @@ def main(argv=None):
         for path, _ in hooks:
             print(f"{'(boot hook)':<32} {os.path.relpath(path)}")
         for t in tests:
-            req = ", ".join(f"{k}={v:#x}" if isinstance(v, int) else f"{k}={v}" for k, v in t.requires.items())
+            req = describe_requires(t.requires)
             print(f"{t.name:<32} {os.path.basename(t.path)}{'  requires ' + req if req else ''}")
         return 0
     only = parse_only(o.only)

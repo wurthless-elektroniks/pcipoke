@@ -95,7 +95,7 @@ def _values(snap):
     return {n: r.value for n, r in snap.items()}
 
 
-@test(requires=M.RAGE2DVD, cases=list(REG3D))
+@test(requires=M.RAGE2, cases=list(REG3D))
 def rage2_3d_readback(t, case):
     """Zero the 3D registers, set SCALE_3D_CNTL for the pass, write each pattern to one register and
     read them all after each write; both passes (SCALE_3D_CNTL itself: one pass, from 0)."""
@@ -177,7 +177,7 @@ LIVE_READ = [n for n in REG3D if n not in ("Z_OFF_PITCH", "Z_CNTL", "SCALE_PITCH
                                            "SCALE_VACC", "TEX_SIZE_PITCH") and not n.startswith("TEX_")]
 
 
-@test(requires=M.RAGE2DVD, cases=list(LIVE))
+@test(requires=M.RAGE2, cases=list(LIVE))
 def rage2_3d_live(t, case):
     """One trapezoid: everything but DST_BRES_LNTH written, registers read, DST_BRES_LNTH written,
     idle, registers read again; the window read back."""

@@ -5,7 +5,8 @@ can't run (agent error, a FIFO or idle wait that times out, a lost rig).
 
 Data: device-tests/data/macrun_iic/<group>.jsonl.gz, made by tools/macrun_to_pcipoke.py from
 macrun's suite results (see that tool for the changes it makes to the streams:
-writes below 0x100 other than HW_DEBUG dropped, VRAM offsets from 3 MB moved down by 2 MB).
+writes below 0x100 other than HW_DEBUG dropped, VRAM offsets from 3 MB moved down by 2 MB). HW_DEBUG
+writes are OR'd into the value _boot.py left, as the driver's read-modify-write does on real hardware.
 
 Tests:
   rage2_engine_fill    canary: one engine solid fill, read back (the engine's first use)
@@ -27,7 +28,11 @@ Each case:
      bounding box, and a zlib-compressed crop of the bounding box
   6. log FIFO_STAT and GUI_STAT (bit 31 of FIFO_STAT = FIFO overflow: the pacing was wrong)
 
-MACRUN_DATA=<dir> reads the data from somewhere else. Set MACRUN_SURFACES=front to read back only the front buffer (about a third of the
+MACRUN_IDLE_EACH_DRAW=1 waits for the engine to go idle after every DST_BRES_LNTH write (each trapezoid),
+so no register write reaches the chip while a draw is running (for telling timing-dependent output from
+the rest). MACRUN_DATA=<dir> reads the data from somewhere else. MACRUN_FIFO_WAIT_US sets how long a FIFO wait
+may take (default 200 ms): geom edge_cases and edge_cases_tex hold a triangle that takes the card
+about 0.8 s to draw, so they time out at the default. Set MACRUN_SURFACES=front to read back only the front buffer (about a third of the
 transfer); the default reads all of them.
 
 Register names are recalled from atyfb / atiregs.h; the setup values come from the MAME trace.
@@ -41,12 +46,16 @@ import zlib
 
 from pcipoke.testing import test
 
-RAGE2DVD = dict(vendor=0x1002, device=0x4755)
+RAGE2 = dict(vendor=0x1002, device=(0x4755, 0x4756))      # RAGE II+DVD, RAGE IIC PCI (as _mach64.RAGE2)
+MIN_VRAM = 4 << 20                  # the streams' surfaces and textures sit up to 4 MB
 DATA = os.environ.get("MACRUN_DATA") or os.path.join(os.path.dirname(os.path.abspath(__file__)), "data", "macrun_iic")
 REGS = 0x7FFC00                     # block 0 in the aperture (BAR0)
 
 GEN_TEST_CNTL, BUS_CNTL = 0x0D0, 0x0A0
 DST_OFF_PITCH, DST_Y_X, DST_HEIGHT_WIDTH = 0x100, 0x10C, 0x118
+HW_DEBUG = 0x07C
+DST_BRES_LNTH = 0x120                # a write with bit 15 set starts a trapezoid
+IDLE_EACH_DRAW = os.environ.get("MACRUN_IDLE_EACH_DRAW") == "1"
 Z_CNTL, SRC_CNTL, SCALE_3D_CNTL, HOST_DATA0, HOST_CNTL, PAT_CNTL = 0x14C, 0x1B4, 0x1FC, 0x200, 0x240, 0x288
 SC_LEFT_RIGHT, SC_TOP_BOTTOM = 0x2A8, 0x2B4
 DP_FRGD_CLR, DP_WRITE_MASK, DP_CHAIN_MASK, DP_PIX_WIDTH, DP_MIX, DP_SRC = 0x2C4, 0x2C8, 0x2CC, 0x2D0, 0x2D4, 0x2D8
@@ -65,7 +74,7 @@ CLEAR_BYTES = 3 << 20               # surfaces end below 0x2C3000, textures belo
 WIDTH, HEIGHT = 640, 480
 BYTES_PER_PIXEL = {2: 1, 3: 2, 4: 2, 5: 3, 6: 4}
 FIFO_GROUP = 8
-FIFO_WAIT_US = 200_000
+FIFO_WAIT_US = int(os.environ.get("MACRUN_FIFO_WAIT_US", 200_000))     # geom edge_cases needs ~1 s
 IDLE_WAIT_US = 2_000_000
 
 
@@ -74,7 +83,9 @@ IDLE_WAIT_US = 2_000_000
 def _card(t):
     init = t.boot.get(t.device.name, {}).get("gu_init")
     if not init or not init["ok"]:
-        t.skip("_boot.py's RAGE II+DVD init didn't run or its VRAM test failed")
+        t.skip("_boot.py's card init didn't run or its VRAM test failed")
+    if init["vram_bytes"] < MIN_VRAM:
+        t.skip(f"{init['vram_bytes'] >> 20} MB of VRAM; the streams need {MIN_VRAM >> 20} MB")
     return t.device.bar(0).start
 
 
@@ -178,7 +189,7 @@ def setup(t):
         engine_reset(t, t.device.bar(0).start)
 
 
-@test(requires=RAGE2DVD)
+@test(requires=RAGE2)
 def rage2_engine_fill(t):
     """One 64 x 16 solid fill at 32 bpp into VRAM at 3 MB, read back. The first time the card's
     drawing engine runs; logged, not judged."""
@@ -213,6 +224,13 @@ def _replay(t, group, case):
     first_pix = next((struct.unpack_from("<I", ops, 6 * i + 2)[0] for i in range(n)
                       if struct.unpack_from("<H", ops, 6 * i)[0] & 0x3FC == DP_PIX_WIDTH), 0x3)
     chain = 0x8080 if first_pix & 0xF == 6 else 0x4210
+    # The 3D extension does HW_DEBUG |= 0xB at TtRegister (a read-modify-write); macrun's fake chip read
+    # 0, so the streams hold a plain write of 0x0000000B. Replayed as the driver does it: OR'd into what
+    # _boot.py left (on a PC RAGE IIC with SDRAM, clearing bit 18 corrupts the high 32 bits of every
+    # 64-bit VRAM word).
+    keep = t.boot.get(t.device.name, {}).get("gu_init", {}).get("regs", {}).get("HW_DEBUG")
+    if keep is None:
+        keep = t.rig.read32(ap + REGS + HW_DEBUG)
     vram = {}
     for index, off, hexdata in c["vram"]:
         vram.setdefault(index, []).append((off, bytes.fromhex(hexdata)))
@@ -241,16 +259,24 @@ def _replay(t, group, case):
                     i += 1
                 w.burst(reg, values)
             elif tag & 0x1000:
-                w.reg(reg, value & 0xFF, 1, (tag >> 10) & 3)
+                lane = (tag >> 10) & 3
+                if reg == HW_DEBUG:
+                    value |= keep >> (8 * lane)
+                w.reg(reg, value & 0xFF, 1, lane)
             else:
+                if reg == HW_DEBUG:
+                    value |= keep
                 w.reg(reg, value)
+                if IDLE_EACH_DRAW and reg == DST_BRES_LNTH:
+                    w.idle()
             i += 1
         w.idle()
         fifo = b.read(ap + REGS + FIFO_STAT, 4)
         gui = b.read(ap + REGS + GUI_STAT, 4)
 
     t.result("stream", {"writes": n, "phases": len(c["phases"]), "relocated": c["relocated"],
-                        "skipped": c["skipped"], "desc": c["desc"]})
+                        "skipped": c["skipped"], "desc": c["desc"], "hw_debug_boot": keep,
+                        "idle_each_draw": IDLE_EACH_DRAW})
     t.result("FIFO_STAT", fifo.value, overflow=bool(fifo.value >> 31))
     t.result("GUI_STAT", gui.value)
     surfaces = c["surfaces"]
@@ -276,7 +302,7 @@ def _make(group):
     def run(t, case):
         _replay(t, group, case)
     run.__doc__ = f"macrun group {group}: replay each case's stream, log what it draws"
-    test(run, cases=cases, requires=RAGE2DVD, name=f"macrun_{group}")
+    test(run, cases=cases, requires=RAGE2, name=f"macrun_{group}")
 
 
 for _group in _groups():

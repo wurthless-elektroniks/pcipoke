@@ -111,7 +111,7 @@ def _run(t, pitch, rows, draws, label, background=None):
 
 # ---------------------------------------------------------------- ordered: the table, 555 and 565
 
-@test(requires=M.RAGE2DVD, cases=list(FMT))
+@test(requires=M.RAGE2, cases=list(FMT))
 def rage2_dither_ordered(t, case):
     """v = 0..255 as 4 x 8 blocks at X 4(v mod 64), Y 8(v div 64) on a 256 x 32 surface, R = G = B = v."""
     pitch, rows = 256, 32
@@ -154,7 +154,7 @@ DIFFUSE["channels_differ"] = _diffuse(spans=[dict(x0=0, x1=64, y=0, rows=4, rgb=
 DIFFUSE["repeat_44"] = None             # special: drawn three times, read after each
 
 
-@test(requires=M.RAGE2DVD, cases=list(DIFFUSE))
+@test(requires=M.RAGE2, cases=list(DIFFUSE))
 def rage2_dither_diffuse(t, case):
     """SCALE_DITHER clear (the driver's mode); 64 x 8 surface. See the module docstring."""
     pitch, rows = 64, 8
@@ -208,7 +208,7 @@ BLEND = {f"{fmt}_{recipe}_{mode}": (fmt, recipe, mode)
          for fmt in FMT for recipe in ("add_black", "alpha0") for mode in MODES}
 
 
-@test(requires=M.RAGE2DVD, cases=list(BLEND))
+@test(requires=M.RAGE2, cases=list(BLEND))
 def rage2_dither_blend(t, case):
     """A background of every level as 4 x 8 blocks (2D fills: ARGB1555 level L in all three channels at
     X 4L; RGB565 red/blue L, green 2L), blended over by one shaded trapezoid that leaves it equal."""

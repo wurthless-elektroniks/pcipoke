@@ -1,4 +1,4 @@
-"""Shared helpers for mach64 GT-B (RAGE II+DVD) engine tests: register offsets, FIFO-paced writes,
+"""Shared helpers for mach64 GT-B (RAGE II+DVD, RAGE IIC) engine tests: register offsets, FIFO-paced writes,
 engine reset and recovery, and the three ways of drawing a rectangle (2D fill, 3D trapezoid, front-end
 scaler). Not a test file (the leading underscore keeps the runner from loading it); test files load it
 with _sibling("_mach64").
@@ -11,7 +11,13 @@ import struct
 
 from pcipoke import AgentError, RigLost
 
-RAGE2DVD = dict(vendor=0x1002, device=0x4755)
+# The mach64 GT-B cards these tests run on, for @test(requires=...). A test common to both lists
+# RAGE2; one that only applies to one model uses that model's own filter.
+RAGE2DVD_ID, RAGE2C_PCI_ID = 0x4755, 0x4756           # RAGE II+DVD (GU), RAGE IIC PCI (GV)
+RAGE2 = dict(vendor=0x1002, device=(RAGE2DVD_ID, RAGE2C_PCI_ID))
+RAGE2DVD = dict(vendor=0x1002, device=RAGE2DVD_ID)
+RAGE2C_PCI = dict(vendor=0x1002, device=RAGE2C_PCI_ID)
+MIN_VRAM = 4 << 20                  # the tests put surfaces and textures up to 4 MB
 REGS = 0x7FFC00                     # block 0 in the aperture (BAR0)
 
 # ---------------------------------------------------------------- registers (byte offsets in block 0)
@@ -111,13 +117,22 @@ class Writer:
         self.pending = 0
 
 
+def ready(t):
+    """_boot.py's record of the card's bring-up (card["gu_init"]) if it ran and its VRAM test
+    passed, else None. vram_bytes is the size the bring-up found."""
+    init = t.boot.get(t.device.name, {}).get("gu_init") if t.device else None
+    return init if init and init["ok"] else None
+
+
 class Card:
-    """The RAGE II+DVD under test: BAR0's aperture and register block."""
+    """The card under test (any of RAGE2): BAR0's aperture and register block."""
 
     def __init__(self, t):
-        init = t.boot.get(t.device.name, {}).get("gu_init") if t.device else None
-        if not init or not init["ok"]:
-            t.skip("_boot.py's RAGE II+DVD init didn't run or its VRAM test failed")
+        init = ready(t)
+        if not init:
+            t.skip("_boot.py's card init didn't run or its VRAM test failed")
+        if init["vram_bytes"] < MIN_VRAM:
+            t.skip(f"{init['vram_bytes'] >> 20} MB of VRAM; these tests need {MIN_VRAM >> 20} MB")
         self.t, self.rig = t, t.rig
         self.ap = t.device.bar(0).start
         self.regs = self.ap + REGS

@@ -152,7 +152,7 @@ def _trapezoid(t, mode, pattern, interp, z=False, extra_setup=None):
 ISOLATE = [f"{m}:{reg}:{pat}" for m in MODES for reg in ("none",) + ST for pat in PATTERNS]
 
 
-@test(requires=M.RAGE2DVD, cases=ISOLATE)
+@test(requires=M.RAGE2, cases=ISOLATE)
 def rage2_st_isolate(t, case):
     """One S/T register at VALUE (or none), all the others and the colours 0; see the module docstring."""
     mode, reg, pattern = case.split(":")
@@ -182,7 +182,7 @@ OVERFLOW = {
 }
 
 
-@test(requires=M.RAGE2DVD, cases=list(OVERFLOW))
+@test(requires=M.RAGE2, cases=list(OVERFLOW))
 def rage2_3d_overflow(t, case):
     """Interpolators past their range; logs every pixel of the trapezoid's rows (and the Z buffer's)."""
     pattern, interp, z = OVERFLOW[case]

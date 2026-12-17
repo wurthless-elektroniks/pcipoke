@@ -140,14 +140,14 @@ def _case(t, rows, a_y_inc, cntl, src):
         _read(t, card, rows, "blended")
 
 
-@test(requires=M.RAGE2DVD, cases=list(FULL))
+@test(requires=M.RAGE2, cases=list(FULL))
 def rage2_blend_full(t, case):
     """256 x 256: d = X, alpha = Y; see the module docstring."""
     fog, s, d, src = FULL[case]
     _case(t, 256, ONE, _cntl(fog, s, d), src)
 
 
-@test(requires=M.RAGE2DVD, cases=CODE_CASES)
+@test(requires=M.RAGE2, cases=CODE_CASES)
 def rage2_blend_codes(t, case):
     """256 x 16: d = X, alpha = 17Y, source SRC_B; factor codes from the case name."""
     s, d = (int(p[1:]) for p in case.split("_"))

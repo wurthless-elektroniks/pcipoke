@@ -161,7 +161,7 @@ def _finish(t, card, ran, surf, pitch, rows):
     t.save("rows.zlib", zlib.compress(data, 6))
 
 
-@test(requires=M.RAGE2DVD, cases=_phase_cases)
+@test(requires=M.RAGE2, cases=_phase_cases)
 def rage2_stall_phase(t, case):
     """One triangle phase of edge_cases after the stream's set-up (or the whole stream: "all")."""
     s = _load()
@@ -213,7 +213,7 @@ def _suspect():
     return _load()["ops"][SUSPECT:dict(phases)[SUSPECT]]
 
 
-@test(requires=M.RAGE2DVD, cases=list(VARIANTS))
+@test(requires=M.RAGE2, cases=list(VARIANTS))
 def rage2_stall_variant(t, case):
     """The suspect phase with one register's writes changed (Z_CNTL: written just before it)."""
     over = VARIANTS[case]
@@ -246,7 +246,7 @@ SMALL = {
 }
 
 
-@test(requires=M.RAGE2DVD, cases=list(SMALL))
+@test(requires=M.RAGE2, cases=list(SMALL))
 def rage2_trap_small(t, case):
     """Small trapezoids on a 64-pixel ARGB1555 surface at 2 MB (rows 0..47 read back); lead at Y 2."""
     c = SMALL[case]
@@ -298,7 +298,7 @@ def _small_writes(w, c):
              (M.DST_BRES_LNTH, M.LOAD_TRAIL | ((c["trail_x"] & 0x7FFF) << 16) | M.DRAW_TRAP | c["rows"])))
 
 
-@test(requires=M.RAGE2DVD, cases=list(PATIENCE))
+@test(requires=M.RAGE2, cases=list(PATIENCE))
 def rage2_stall_patience(t, case):
     """Is the stall slow or stuck? The draw is started, then GUI_STAT is read every 10 ms for 6 s inside
     one batch (the agent's DELAY times it, not the network), then polled for up to 60 s more (wall time).

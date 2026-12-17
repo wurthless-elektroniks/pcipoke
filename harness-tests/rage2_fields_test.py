@@ -197,7 +197,7 @@ def run(model):
     rig = Rig(model)
     res = tempfile.mkdtemp()
     runner = Runner(rig, res, out=open(os.devnull, "w"))
-    runner.boot_state = {rig.info.devices[0].name: {"gu_init": {"ok": True}}}
+    runner.boot_state = {rig.info.devices[0].name: {"gu_init": {"ok": True, "vram_bytes": 4 << 20}}}
     runner.booted_for = runner._boot_key(rig.info)
     tests = load_tests([os.path.join(ROOT, "device-tests", "rage2_fields.py")])
     for t in tests:

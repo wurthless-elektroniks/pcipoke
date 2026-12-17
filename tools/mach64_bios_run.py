@@ -226,7 +226,7 @@ def hook_intr(uc, intno, user):
             uc.reg_write(UC_X86_REG_CX, 0x0001); clc(); return
         if fn == 0x02:
             dev = uc.reg_read(UC_X86_REG_CX); ven = uc.reg_read(UC_X86_REG_DX); idx = uc.reg_read(UC_X86_REG_SI)
-            if ven == 0x1002 and dev == 0x4755 and idx == 0:
+            if (ven, dev) == struct.unpack_from('<HH', cfg, 0) and idx == 0:
                 uc.reg_write(UC_X86_REG_BX, bdf); ok()
             else:
                 uc.reg_write(UC_X86_REG_AX, (0x86 << 8) | (ax & 0xFF)); uc.reg_write(UC_X86_REG_EFLAGS, uc.reg_read(UC_X86_REG_EFLAGS) | 1)

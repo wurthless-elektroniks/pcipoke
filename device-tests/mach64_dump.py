@@ -79,13 +79,12 @@ IMAC_IIC_PLL = {0x00: 0xCD, 0x01: 0xD5, 0x02: 0x1F, 0x03: 0x64, 0x04: 0xB5, 0x05
 MEM_TYPES = ["off", "DRAM", "EDO", "HPDRAM", "SDRAM", "SGRAM", "WRAM", "reserved"]
 
 
+GT_FAMILY = dict(vendor=ATI, device=tuple(GT_IDS))
+
+
 def _card(t):
-    """The first mach64 GT-family card on the rig (requires= takes one ID only)."""
-    for d in t.info.devices:
-        if d.vendor == ATI and d.device in GT_IDS:
-            t.device = d
-            return d
-    t.skip("no mach64 GT-family card")
+    """The first mach64 GT-family card on the rig (the tests require GT_FAMILY)."""
+    return t.device
 
 
 def _io_base(t, dev):
@@ -101,7 +100,7 @@ def _io_base(t, dev):
 
 # ------------------------------------------------------------------ PCI
 
-@test
+@test(requires=GT_FAMILY)
 def mach64_dump_pci(t):
     dev = _card(t)
     t.result("card", GT_IDS[dev.device], vendor_id=dev.vendor, device_id=dev.device, revision=dev.revision,
@@ -154,7 +153,7 @@ def _rom_facts(t, rom):
                      note="layout per atyfb's init_from_bios, unverified for GT-B")
 
 
-@test
+@test(requires=GT_FAMILY)
 def mach64_dump_rom(t):
     dev = _card(t)
     rom = dev.bar(6)
@@ -177,7 +176,7 @@ def mach64_dump_rom(t):
 
 # ------------------------------------------------------------------ registers
 
-@test(cases=["block0", "pll"])
+@test(requires=GT_FAMILY, cases=["block0", "pll"])
 def mach64_dump_regs(t, case):
     dev = _card(t)
     base = _io_base(t, dev)
@@ -231,7 +230,7 @@ def mach64_dump_regs(t, case):
                       "the iMac's is 83.6")
 
 
-@test
+@test(requires=GT_FAMILY)
 def mach64_dump_aperture(t):
     dev = _card(t)
     io_base = _io_base(t, dev)

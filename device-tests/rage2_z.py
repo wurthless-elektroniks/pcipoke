@@ -86,7 +86,7 @@ def setup(t):
 CASES = [f"{m}:{p}:{z}" for m in MODES for p in PATTERNS for z in ZSETS]
 
 
-@test(requires=M.RAGE2DVD, cases=CASES)
+@test(requires=M.RAGE2, cases=CASES)
 def rage2_z_plane(t, case):
     """One trapezoid, Z buffer on (test ALWAYS); every Z value of the window logged."""
     mode, pattern, zset = case.split(":")

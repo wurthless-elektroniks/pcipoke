@@ -129,6 +129,15 @@ class Bar:
         return f"<{name} {self.start:#010x}-{self.end:#010x} ({_size_text(self.size)}, {kind})>"
 
 
+def _id_matches(value, want):
+    """find()'s ID test: no criterion, one ID, or a collection of IDs."""
+    if want is None:
+        return True
+    if isinstance(want, int):
+        return value == want
+    return value in want
+
+
 def _size_text(n):
     for unit, shift in (("GB", 30), ("MB", 20), ("KB", 10)):
         if n >= 1 << shift and n % (1 << shift) == 0:
@@ -191,12 +200,14 @@ class Info:
 
     def find(self, vendor=None, device=None, class_code=None, bdf=None):
         """Devices matching every given criterion. class_code may be a full
-        24-bit code or just the base class (e.g. 0x03 for display)."""
+        24-bit code or just the base class (e.g. 0x03 for display). vendor and
+        device may each be one ID or a collection of IDs (any of them matches),
+        so one filter can cover several models of a card family."""
         out = []
         for d in self.devices:
-            if vendor is not None and d.vendor != vendor:
+            if not _id_matches(d.vendor, vendor):
                 continue
-            if device is not None and d.device != device:
+            if not _id_matches(d.device, device):
                 continue
             if bdf is not None and d.bdf != parse_bdf(bdf):
                 continue

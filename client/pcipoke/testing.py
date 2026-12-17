@@ -19,7 +19,9 @@ Options for @test:
             single case. Case ids should be short and printable: ints, strings,
             tuples.
   requires  device filter as for Info.find (vendor, device, class_code, bdf);
-            the test is skipped when nothing matches. t.device is the first match.
+            vendor and device may be a collection of IDs, so a test common to
+            several models names them all; the test is skipped when nothing
+            matches. t.device is the first match.
   needs_dma skip unless the rig has a DMA region
   reboot    None, "test" (reset the rig before the test) or "case" (before every case)
   seed      base for t.rng; a case's generator depends only on (seed, test, case),

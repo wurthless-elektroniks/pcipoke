@@ -73,6 +73,9 @@ check(info.fake and info.dma == (0x01800000, 0x00800000), "INFO: fake mode, DMA 
 check([d.name for d in info.find(class_code=0x03)] == ["00:0a.0"], "find by base class")
 check([d.name for d in info.find(class_code=0x060000)] == ["00:00.0"], "find by full class code")
 check(info.find(vendor=0x5333) == [], "find with no match is empty, not an error")
+check([x.name for x in info.find(vendor=0x1002, device=(0x4755, 0x4756))] == ["00:0a.0"], "find with a set of device IDs")
+check(info.find(vendor=0x1002, device=(0x4754, 0x4756)) == [], "find with a set of IDs that doesn't hold the device")
+check([x.name for x in info.find(vendor=[0x5333, 0x1002], device=0x4755)] == ["00:0a.0"], "find with a list of vendor IDs")
 d = info.find(vendor=0x1002, device=0x4755)[0]
 check(d.bars[0].assigned and d.bars[0].prefetchable and d.bars[0].size == 16 << 20, "Bar decoding")
 check(not d.bars[1].assigned, "unassigned BAR")
