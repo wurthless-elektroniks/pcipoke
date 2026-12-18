@@ -97,11 +97,28 @@ def _phase_cases(t=None):
     return [f"p{a}" for a, b in phases if b > a] + ["all"]
 
 
-def _write(w, tag, value):
+HW_DEBUG = 0x07C
+
+
+def _hw_debug(t, card):
+    """HW_DEBUG as _boot.py left it (read from the card if the boot didn't record it)."""
+    keep = t.boot.get(t.device.name, {}).get("gu_init", {}).get("regs", {}).get("HW_DEBUG")
+    return card.r(HW_DEBUG) if keep is None else keep
+
+
+def _write(w, tag, value, keep):
+    """One stream write. HW_DEBUG writes are OR'd into keep, as in rage2_macrun.py: the stream's plain
+    0x0000000B is the Mac 3D extension's HW_DEBUG |= 0xB seen through macrun's fake chip, and clearing
+    bit 18 on a PC RAGE IIC with SDRAM corrupts the high 32 bits of every 64-bit VRAM word."""
     reg = tag & 0x3FC
     if tag & 0x1000:
-        w.reg(reg + ((tag >> 10) & 3), value & 0xFF, 1)
+        lane = (tag >> 10) & 3
+        if reg == HW_DEBUG:
+            value |= keep >> (8 * lane)
+        w.reg(reg + lane, value & 0xFF, 1)
     else:
+        if reg == HW_DEBUG:
+            value |= keep
         w.reg(reg, value)
 
 
@@ -119,17 +136,18 @@ def _replay(t, writes, label):
     """Preamble, the stream before the first triangle, then writes; idle; log."""
     card = M.Card(t)
     card.engine_reset()
+    keep = _hw_debug(t, card)
     s = _load()
     _, first = _phases()
 
     def build(w):
         _preamble(w)
         for tag, value in s["ops"][:first]:
-            _write(w, tag, value)
+            _write(w, tag, value, keep)
         w.drain(IDLE_US)
         out = w.b.read(card.regs + M.GUI_STAT)
         for tag, value in writes:
-            _write(w, tag, value)
+            _write(w, tag, value, keep)
         return out
 
     t.result("setup", dict(label=label, writes=[[tag & 0x3FC, v] for tag, v in writes][:200], n=len(writes)))
@@ -307,6 +325,7 @@ def rage2_stall_patience(t, case):
     import time
     card = M.Card(t)
     card.engine_reset()
+    keep = _hw_debug(t, card)
     c = PATIENCE[case]
 
     def build(w):
@@ -315,10 +334,10 @@ def rage2_stall_patience(t, case):
             phases, first = _phases()
             _preamble(w)
             for tag, value in s["ops"][:first]:
-                _write(w, tag, value)
+                _write(w, tag, value, keep)
             w.drain(IDLE_US)
             for tag, value in s["ops"][STALL_PHASE:dict(phases)[STALL_PHASE]]:
-                _write(w, tag, value)
+                _write(w, tag, value, keep)
         else:
             M.base_state(w)
             M.clear(w, SURF, 48 * PITCH * 2)

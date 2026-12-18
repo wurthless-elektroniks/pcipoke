@@ -35,6 +35,11 @@ may take (default 200 ms): geom edge_cases and edge_cases_tex hold a triangle th
 about 0.8 s to draw, so they time out at the default. Set MACRUN_SURFACES=front to read back only the front buffer (about a third of the
 transfer); the default reads all of them.
 
+MACRUN_DAC=read logs the DAC (screen) palette and DAC_CNTL before each case. MACRUN_DAC=RRGGBB also loads every
+palette entry with that colour first (8-bit DAC for the load, DAC_CNTL put back), and puts the palette back after
+the case. The streams' DAC_CNTL writes are dropped, so a CL8 draw shows one fixed DAC entry (209 on the RAGE II+DVD,
+0 on the PCI RAGE IIC), whatever the uninitialised palette holds; this pins it down.
+
 Register names are recalled from atyfb / atiregs.h; the setup values come from the MAME trace.
 """
 import array
@@ -76,6 +81,9 @@ BYTES_PER_PIXEL = {2: 1, 3: 2, 4: 2, 5: 3, 6: 4}
 FIFO_GROUP = 8
 FIFO_WAIT_US = int(os.environ.get("MACRUN_FIFO_WAIT_US", 200_000))     # geom edge_cases needs ~1 s
 IDLE_WAIT_US = 2_000_000
+DAC_W_INDEX, DAC_DATA, DAC_R_INDEX, DAC_CNTL = 0x0C0, 0x0C1, 0x0C3, 0x0C4
+DAC_8BIT, DAC_CL8_INDEX = 0x100, 0x800
+DAC_MODE = os.environ.get("MACRUN_DAC", "")
 
 
 # ------------------------------------------------------------------ helpers
@@ -215,10 +223,50 @@ def rage2_engine_fill(t):
     t.save("fill.bin", data)
 
 
+def _read_dac(t, ap):
+    with t.rig.batch() as b:
+        cntl = b.read(ap + REGS + DAC_CNTL, 4)
+        b.write(ap + REGS + DAC_R_INDEX, 0, 1)
+        pal = [b.read(ap + REGS + DAC_DATA, 1) for _ in range(768)]
+    return cntl.value, [p.value for p in pal]
+
+
+def _dac(t, ap):
+    """MACRUN_DAC (see the module docstring). Returns (DAC_CNTL, palette) to put back, or None."""
+    if not DAC_MODE:
+        return None
+    cntl, pal = _read_dac(t, ap)
+    t.result("DAC before", {"DAC_CNTL": cntl, "palette": pal})
+    if DAC_MODE == "read":
+        return None
+    rgb = int(DAC_MODE, 16)
+    with t.rig.batch() as b:
+        b.write(ap + REGS + DAC_CNTL, (cntl | DAC_8BIT) & ~DAC_CL8_INDEX, 4)
+        b.write(ap + REGS + DAC_W_INDEX, 0, 1)
+        for _ in range(256):
+            for shift in (16, 8, 0):
+                b.write(ap + REGS + DAC_DATA, (rgb >> shift) & 0xFF, 1)
+        b.write(ap + REGS + DAC_CNTL, cntl, 4)
+    after_cntl, after = _read_dac(t, ap)
+    t.result("DAC loaded", {"colour": rgb, "DAC_CNTL": after_cntl, "entries_0_1_209": [after[0:3], after[3:6],
+                                                                                        after[627:630]]})
+    return cntl, pal
+
+
+def _put_dac_back(t, ap, saved):
+    cntl, pal = saved
+    with t.rig.batch() as b:
+        b.write(ap + REGS + DAC_CNTL, cntl, 4)
+        b.write(ap + REGS + DAC_W_INDEX, 0, 1)
+        for v in pal:
+            b.write(ap + REGS + DAC_DATA, v, 1)
+
+
 def _replay(t, group, case):
     ap = _card(t)
     c = _load(group)[case]
     engine_reset(t, ap)
+    saved_dac = _dac(t, ap)
     ops = bytes.fromhex(c["ops"])
     n = len(ops) // 6
     first_pix = next((struct.unpack_from("<I", ops, 6 * i + 2)[0] for i in range(n)
@@ -293,6 +341,8 @@ def _replay(t, group, case):
             row = pitch_px * bpp
             crop = b"".join(data[y * row + x0 * bpp:y * row + (x1 + 1) * bpp] for y in range(y0, y1 + 1))
             t.save(f"{offset:06x}_{x0}_{y0}_{x1 - x0 + 1}x{y1 - y0 + 1}_{bpp}.zlib", zlib.compress(crop, 6))
+    if saved_dac:
+        _put_dac_back(t, ap, saved_dac)
 
 
 def _make(group):
