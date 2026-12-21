@@ -154,8 +154,9 @@ def main():
     check(all(d["86box_level"] == d["of"] and d["texel_at_level"] == d["of"] for d in b["mip"].values()),
           "synthetic: 86Box's level and the texel at it 100%")
     check(set(b["mip"]["ramp"]["levels"]) != {0}, f"synthetic: the ramp crosses levels {b['mip']['ramp']['levels']}")
-    fb = b["filter"]["mag_bilinear"]["best_models"][0]
-    check(fb[0] == "half-texel offset, 8 bits, (a(256-f)+bf+128)>>8" and fb[1] == [b["filter"]["mag_bilinear"]["fit_of"]] * 3,
+    # on a map of 0 and 255 the card's own rounding ("halves") fits as well, so look among the best
+    fb = next((m for m in b["filter"]["mag_bilinear"]["best_models"] if m[0].endswith("8 bits, (a(256-f)+bf+128)>>8")), ["not found", None])
+    check(fb[0].startswith("half-texel offset") and fb[1] == [b["filter"]["mag_bilinear"]["fit_of"]] * 3,
           f"synthetic: bilinear by 86Box's rule found exactly ({fb[0]})")
     h = b["st"]["rows_odd"]["hits"]
     check(h["every increment (6c)"] == 4096 and h["span only"] < 4096 and h["none (86Box)"] < 4096,

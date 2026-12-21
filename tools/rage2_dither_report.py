@@ -13,7 +13,9 @@
   blend     per case: how many background pixels the blend left unchanged, and at which levels the rest
             changed
   models    channel values explained by: diffusion as the ordered rule with the rank replaced by a
-            per-channel carry of M's low 4 bits, 0 at each span's lead, run in the fill direction; blending
+            per-channel carry of M's low 4 bits, 0 at each span's lead, run in the fill direction (the card
+            never restarts it: these spans, multiples of 16 pixels wide, can't tell; see
+            rage2_dither_carry.py); blending
             as the destination expanded by bit replication (or a plain shift, for comparison), then
             quantized by the case's dither mode
 

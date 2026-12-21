@@ -69,7 +69,7 @@ KNOWN = [
 
     # ---------------------------------------------------------------- RAGE II+DVD / RAGE IIC PCI
     dict(name="GUI_STAT bits 25:16", why="0x30 idle on the II+DVD, 0x80 on the IIC PCI (free FIFO entries?)",
-         chips=RAGE2_PAIR, field=r"\.GUI_STAT", mask=0x03FF0000),
+         chips=RAGE2_PAIR, field=r"(\[\d+\])?\.GUI_STAT", mask=0x03FF0000),
     dict(name="GUI_STAT bits 25:16", why="0x30 idle on the II+DVD, 0x80 on the IIC PCI (free FIFO entries?)",
          chips=RAGE2_PAIR, what="(?i)gui_stat.*", field=r"\[\d+\]\[1\]|", mask=0x03FF0000),
     dict(name="GUI_STAT bits 25:16", why="0x30 idle on the II+DVD, 0x80 on the IIC PCI (free FIFO entries?)",
@@ -84,7 +84,7 @@ KNOWN = [
     dict(name="CONFIG_STAT0 straps", why="SGRAM (type 5) on the II+DVD, SDRAM (type 4) on the IIC PCI",
          chips=RAGE2_PAIR, field=r"\.CONFIG_STAT0", values={RAGE2DVD: 0x15, RAGE2C_PCI: 0x00800094}),
     dict(name="blend source codes 6/7", why="bitwise on the II+DVD, the same as 4/5 on the IIC PCI",
-         chips=RAGE2_PAIR, test="rage2_blend_codes|rage2_blend67_.*", case="(.*_)?s[67]_.*", field=r"\(bytes\)"),
+         chips=RAGE2_PAIR, test="rage2_blend_codes|rage2_blend67_.*|rage2_blend16_factor", case="(.*_)?s[67]_.*", field=r"\(bytes\)"),
     dict(name="blend source codes 6/7", why="bitwise on the II+DVD, the same as 4/5 on the IIC PCI",
          chips=RAGE2_PAIR, test="rage2_alpha_dst", case=".*_dstalpha", field=r"\(bytes\)"),
     dict(name="HW_DEBUG bit 18", why="which wrong value reads back varies from run to run",

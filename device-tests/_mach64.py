@@ -22,6 +22,7 @@ REGS = 0x7FFC00                     # block 0 in the aperture (BAR0)
 
 # ---------------------------------------------------------------- registers (byte offsets in block 0)
 BUS_CNTL, GEN_TEST_CNTL = 0x0A0, 0x0D0
+CLOCK_CNTL = 0x090                  # byte 0: VCLK select 1:0; byte 1: PLL index 7:2, write enable 1; byte 2: data
 DST_OFF_PITCH, DST_X, DST_Y, DST_Y_X = 0x100, 0x104, 0x108, 0x10C
 DST_WIDTH, DST_HEIGHT, DST_HEIGHT_WIDTH, DST_X_WIDTH = 0x110, 0x114, 0x118, 0x11C     # writes start fills
 DST_BRES_LNTH, DST_BRES_ERR, DST_BRES_INC, DST_BRES_DEC, DST_CNTL = 0x120, 0x124, 0x128, 0x12C, 0x130
@@ -186,6 +187,21 @@ class Card:
         t.result("stuck", stuck, cleared=None)
         self.rig.reboot()
         raise RigLost("rebooted the rig: the engine stayed busy after an engine reset")
+
+
+def plls(t):
+    """All 32 PLL registers, read with the write enable clear."""
+    io = t.device.bar(1).start
+    old = t.rig.io_read(io + CLOCK_CNTL + 1, 1)
+    try:
+        with t.rig.batch() as b:
+            out = []
+            for index in range(32):
+                b.io_write(io + CLOCK_CNTL + 1, index << 2 | old & 1, 1)
+                out.append(b.io_read(io + CLOCK_CNTL + 2, 1))
+    finally:
+        t.rig.io_write(io + CLOCK_CNTL + 1, old & ~2, 1)
+    return [r.value for r in out]
 
 
 # ---------------------------------------------------------------- state and drawing

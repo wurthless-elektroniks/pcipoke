@@ -8,7 +8,7 @@ after (an engine reset follows a stall: DST_X/DST_Y/DST_BRES_LNTH/errors as the 
 variants and the small trapezoids, also 86Box's edge walk for the same registers: its per-row span
 [lead, trail) and the first row where the card's drawn span differs ("crossed" where 86Box's edges have
 crossed: 86Box draws nothing there, the card the wrapped span). --rows CASE prints that case's rows.
-rage2_stall_patience: when the engine went idle (GUI_STAT sampled every 10 ms by the agent, then polled),
+rage2_stall_patience: when the engine went idle (GUI_STAT sampled every "10 ms" by the agent, whose sleeps take 12: scaled to the wall clock; then polled),
 and for the calibration cases the time per pixel walked.
 
 --json prints the analysis as JSON.
@@ -123,6 +123,8 @@ def patience(results):
         idle = recs["idle"]["value"]
         series = recs["GUI_STAT series (ms, value at change)"]["value"]
         ms = idle["within_6s_ms"]
+        if ms is not None and idle["after_6s_s"] is None and idle["wall_s"] > 6:
+            ms *= idle["wall_s"] / 6            # the agent's 10 ms sleeps take about 12
         if ms is None and idle["after_6s_s"] is not None:
             ms = 6000 + idle["after_6s_s"] * 1000
         small = recs["setup"]["value"].get("small")

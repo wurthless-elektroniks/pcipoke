@@ -27,7 +27,7 @@ coordinates; see the suite's docstring).
            TEX_k_OFF each entry names (16k + 3); for the gradient cases, pixels showing their texel's entry
   filter   rage2_tex_filter (part 2): red reads the U weight, green the V weight, blue their product.
            Per case: the bilinear models that explain each channel (offset 0 or half a texel, 4 to 8
-           fraction bits (2 to 8), lerp (a(256 - f) + b f + 128) >> 8 [86Box], without the 128, or / 255), red and
+           fraction bits (2 to 8), lerp with products cut to half units, (a(256 - f) + b f + 128) >> 8 [86Box], ...), red and
            green along row 0 / column 0 as runs, where filtering stops (mag_to_min), and where the alpha
            mask kills (the 0x00FF00FF background shows)
   mipblend rage2_tex_mipblend: along row 0, the step (level-0 texels), red (255: an even level, 0: odd)
@@ -200,6 +200,7 @@ def lod_86box(st, x, size_log2=6, max_lod=6):
 
 
 LERPS = {
+    "halves": lambda a, b, f: (a * (256 - f) >> 7) + (b * f >> 7) + 1 >> 1,       # rage2_light.py; V is filtered before U
     "(a(256-f)+bf+128)>>8": lambda a, b, f: (a * (256 - f) + b * f + 128) >> 8,
     "(a(256-f)+bf)>>8": lambda a, b, f: (a * (256 - f) + b * f) >> 8,
     "(a(255-f)+bf)/255": lambda a, b, f: (a * (255 - f) + b * f + 127) // 255,
@@ -245,7 +246,7 @@ def filt(results, case, s):
                 r += R == fn(cr(u), cr((u + 1) & 31), fu)
                 g += G == fn(cr(v), cr((v + 1) & 31), fv)
                 cb = lambda uu, vv: 255 * (uu & vv & 1)                           # noqa: E731
-                b += B == fn(fn(cb(u, v), cb((u + 1) & 31, v), fu), fn(cb(u, (v + 1) & 31), cb((u + 1) & 31, (v + 1) & 31), fu), fv)
+                b += B == fn(fn(cb(u, v), cb(u, (v + 1) & 31), fv), fn(cb((u + 1) & 31, v), cb((u + 1) & 31, (v + 1) & 31), fv), fu)
             fits[name] = (r, g, b)
         best = sorted(fits.items(), key=lambda kv: -sum(kv[1]))[:5]
         out["best_models"] = [[n, list(v)] for n, v in best]
@@ -399,7 +400,7 @@ def st_case(results, case, s):
     rows = s["rows"] + s.get("second_rows", 0)
     second_at = s["rows"] if s.get("second_rows") else None
     bil = pitch == 256
-    fn = LERPS["(a(256-f)+bf+128)>>8"]
+    fn = LERPS["halves"]
     hits = {}
     for name, kw in ST_VARIANTS.items():
         ws, wt = st_walk(st, "S", rows, second_at, **kw), st_walk(st, "T", rows, second_at, **kw)
@@ -420,7 +421,7 @@ def st_case(results, case, s):
                     c = lambda q: 255 * (q & 1)                                   # noqa: E731
                     cb = lambda q, w: 255 * (q & w & 1)                           # noqa: E731
                     pred = (fn(c(u), c((u + 1) & 31), fu) << 16) | (fn(c(v), c((v + 1) & 31), fv) << 8) | fn(
-                        fn(cb(u, v), cb((u + 1) & 31, v), fu), fn(cb(u, (v + 1) & 31), cb((u + 1) & 31, (v + 1) & 31), fu), fv)
+                        fn(cb(u, v), cb(u, (v + 1) & 31), fv), fn(cb((u + 1) & 31, v), cb((u + 1) & 31, (v + 1) & 31), fv), fu)
                     n += (p & 0xFFFFFF) == pred
                 else:
                     n += (((p >> 16) & 255) >> 3, ((p >> 8) & 255) >> 3) == ((S >> 21) & 31, (T >> 21) & 31)

@@ -175,7 +175,8 @@ GT_CARDS = {
                  expected_pll=[0xAD, 0xD5, 0x21, 0x14, 0x9A, 0x03, 0xFB, 0xE8,
                                0xC4, 0x00, 0x00, 0xE1, 0xA6, 0x1B, 0x00, 0x00]),
     # RAGE IIC PCI (mach64 GV): two SDRAMs (CONFIG_STAT0 type 4); the BIOS assumes a 14.32 MHz
-    # reference: MCLK about 83.1 MHz (PLL_REF_DIV 0x1F, MCLK_FB_DIV 0xB4, post divider 2). Its BIOS
+    # reference: memory about 83.1 MHz (PLL_REF_DIV 0x1F, MCLK_FB_DIV 0xB4, post divider 2), the engine
+    # about 74.8 MHz from SCLK (PLL_GEN_CNTL 0x64, SCLK_FB_DIV (PLL 0x15) 0xA2, post divider 2). Its BIOS
     # sizes with MEM_ADDR_CONFIG and HW_DEBUG bit 18 as well as the size code, and doesn't redo the
     # memory init per try. GEN_TEST_CNTL bit 3 reads 1 at power-on; read-only as on the II+DVD is
     # assumed. EXT_MEM_CNTL bit 28 reads 1 at power-on and still reads 1 after the BIOS writes 0xE0
