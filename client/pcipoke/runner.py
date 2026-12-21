@@ -17,6 +17,16 @@ logged, one JSON object per line, to <results>/failures.jsonl:
 Values a test logs with t.result() go to <results>/results.jsonl, one line per
 result, whatever the case's outcome; files from t.save() go to <results>/files/.
 
+Several cards: a test runs on every fitted device its requires= matches, one
+after the other, with the same cases and the same random inputs. When any test in
+the run matches more than one device, each card gets its own directory,
+<results>/<card>/ (e.g. 1002-4755_01-04.0, IDs then slot), laid out like the
+results of an ordinary run (failures.jsonl, results.jsonl, files/, summary.json),
+so everything that reads a results directory works on a card's directory too.
+<results>/ itself then holds the overall summary.json and what isn't about one
+card. tools/compare_cards.py RESULTS lists where the cards differ. A run in which
+no test matches more than one device is written straight into <results>/.
+
 Boot hooks: a _boot.py in a test directory (or next to a test file) defining
 boot(rig, state) runs once per rig boot, before the first test and again
 whenever the rig comes back from a reboot. state is a dict, shared with tests as
@@ -30,6 +40,9 @@ Options:
   --host/--port   the rig (default $PCIPOKE_HOST / 10.77.0.2)
   --only NAME[:CASE]   run one test, or one case of it (CASE as printed in the log);
                        may be given several times
+  --card CARD     only test this card: its slot (01:04.0), its IDs (1002:4755) or its
+                  device ID (4755); may be given several times. Boot hooks still set
+                  up every card
   --seed N        override every test's seed
   --results DIR   where to write results (default results/<date-time>)
   --list          list the tests and boot hooks and exit
@@ -38,7 +51,8 @@ Options:
                   into <results>/stream.txt and stream.bin (see pcipoke.stream),
                   marked with the boot hook, setup and case each belongs to.
                   tools/mame/pcipoke_replay.lua replays it in MAME and
-                  tools/compare.py compares the two.
+                  tools/compare.py compares the two. One card at a time: pick it
+                  with --card if several match
 """
 import argparse
 import datetime
@@ -95,6 +109,26 @@ def load_tests(paths):
     return tests
 
 
+def card_dir_name(dev):
+    """The name of a card's results directory: its IDs, then its slot."""
+    return f"{dev.vendor:04x}-{dev.device:04x}_{dev.name.replace(':', '-')}"
+
+
+def card_label(dev):
+    return f"{dev.vendor:04x}:{dev.device:04x} at {dev.name}"
+
+
+def matches_card(dev, wanted):
+    """Whether a --card argument (slot, vendor:device or device ID) names this device."""
+    wanted = wanted.lower()
+    return wanted in (dev.name.lower(), f"{dev.vendor:04x}:{dev.device:04x}", f"{dev.device:04x}")
+
+
+def matching_devices(info, testdef, cards=()):
+    """The devices a test runs on: every one its requires= matches, narrowed to --card if given."""
+    return [d for d in info.find(**testdef.requires) if not cards or any(matches_card(d, c) for c in cards)]
+
+
 class BootFailed(Exception):
     """A boot hook raised; the run can't continue."""
 
@@ -137,41 +171,38 @@ def parse_only(items):
     return out
 
 
-class Runner:
-    def __init__(self, rig, results_dir, seed=None, only=None, out=None, boot_hooks=()):
-        self.rig = rig
-        self.results_dir = results_dir
-        self.seed = seed
-        self.only = only or {}
-        self.out = out or sys.stdout
-        os.makedirs(results_dir, exist_ok=True)
-        self.log = open(os.path.join(results_dir, "failures.jsonl"), "w")
-        self.summary = {}
-        self.shown = 0
-        self.boot_hooks = list(boot_hooks)
-        self.recorder = None        # set by main() with --record
-        self.boot_state = {}
-        self.booted_for = None      # boot key the hooks last ran for
-        self.boot_runs = 0
+class ResultsDir:
+    """The files of one results directory: the whole run's, or one card's."""
+
+    def __init__(self, path, device=None):
+        self.path = path
+        self.device = device        # None for the run's own directory
+        os.makedirs(path, exist_ok=True)
+        self.log = open(os.path.join(path, "failures.jsonl"), "w")
         self.results_log = None     # results.jsonl, opened on the first t.result()
         self.results_logged = 0
+        self.summary = {}           # test name -> counts per outcome
 
     def close(self):
         self.log.close()
         if self.results_log:
             self.results_log.close()
 
+    def write_failure(self, rec):
+        self.log.write(json.dumps(rec) + "\n")
+        self.log.flush()
+
     def write_results(self, testdef, case, t):
         """Write what the case logged with t.result() and t.save()."""
         if not t._results:
             return
         if self.results_log is None:
-            self.results_log = open(os.path.join(self.results_dir, "results.jsonl"), "w")
+            self.results_log = open(os.path.join(self.path, "results.jsonl"), "w")
         stem = testdef.name + ("" if case is None else f"_{case}")
         for name, data in t._files:
             fn = re.sub(r"[^A-Za-z0-9._-]", "_", f"{stem}_{name}")
-            os.makedirs(os.path.join(self.results_dir, "files"), exist_ok=True)
-            with open(os.path.join(self.results_dir, "files", fn), "wb") as f:
+            os.makedirs(os.path.join(self.path, "files"), exist_ok=True)
+            with open(os.path.join(self.path, "files", fn), "wb") as f:
                 f.write(data)
             for rec in t._results:
                 if rec["what"] == f"file {name}" and rec["value"] is None:
@@ -189,6 +220,44 @@ class Runner:
         self.results_logged += len(t._results)
         t._results, t._files = [], []
 
+
+def total_counts(summary):
+    totals = dict.fromkeys(OUTCOMES, 0)
+    for counts in summary.values():
+        for k, v in counts.items():
+            totals[k] += v
+    return totals
+
+
+class Runner:
+    def __init__(self, rig, results_dir, seed=None, only=None, out=None, boot_hooks=(), cards=(), per_card=False):
+        self.rig = rig
+        self.results_dir = results_dir
+        self.seed = seed
+        self.only = only or {}
+        self.out = out or sys.stdout
+        self.cards = list(cards)    # --card: which of the matching devices to test
+        self.per_card = per_card    # every card in its own directory (main() decides for the whole run)
+        self.run_results = ResultsDir(results_dir)
+        self.card_results = {}      # directory name -> ResultsDir, as cards come up
+        self.current = self.run_results     # where the running test's records go
+        self.summary = {}           # test name -> counts, over all cards
+        self.shown = 0
+        self.boot_hooks = list(boot_hooks)
+        self.recorder = None        # set by main() with --record
+        self.boot_state = {}
+        self.booted_for = None      # boot key the hooks last ran for
+        self.boot_runs = 0
+
+    @property
+    def results_logged(self):
+        return self.run_results.results_logged + sum(r.results_logged for r in self.card_results.values())
+
+    def close(self):
+        self.run_results.close()
+        for r in self.card_results.values():
+            r.close()
+
     def say(self, text):
         print(text, file=self.out, flush=True)
 
@@ -203,12 +272,12 @@ class Runner:
         if t is not None and t._notes:
             rec["notes"] = list(t._notes)
         rec.update(extra)
-        self.log.write(json.dumps(rec) + "\n")
-        self.log.flush()
+        self.current.write_failure(rec)
         if self.shown < 20:
             what = extra.get("check") or extra.get("message", "")
             self.say(f"    {outcome.upper()} {testdef.name}"
-                     f"{'' if case is None else f'[{case}]'}: {what}")
+                     f"{'' if case is None else f'[{case}]'}"
+                     f"{f' ({card_label(self.current.device)})' if self.current.device else ''}: {what}")
             self.shown += 1
             if self.shown == 20:
                 self.say("    (further entries only in failures.jsonl)")
@@ -244,8 +313,7 @@ class Runner:
                        "time": datetime.datetime.now().isoformat(timespec="seconds"),
                        "rig": {"boot_id": self.rig.info.boot_id, "agent": self.rig.info.agent_version},
                        "message": repr(e), "traceback": traceback.format_exc()}
-                self.log.write(json.dumps(rec) + "\n")
-                self.log.flush()
+                self.run_results.write_failure(rec)
                 self.say(f"    ERROR in boot hook {os.path.relpath(path)}: {e!r}")
                 raise BootFailed(str(e)) from e
         self.booted_for = key
@@ -290,26 +358,57 @@ class Runner:
     # ---------------------------------------------------------- running
 
     def run_test(self, testdef):
+        """Run a test on every device it matches (once, without a device, if it has no requires=).
+        Returns its counts, summed over the cards."""
         counts = dict.fromkeys(OUTCOMES, 0)
-        self.summary[testdef.name] = counts
-        selected = self.only.get(testdef.name, None) if self.only else None
-        t = Context(self.rig, testdef, self.seed)
-        t.boot = self.boot_state
+        self.summary[testdef.name] = self.run_results.summary[testdef.name] = counts
         self.ensure_boot()
 
+        devices = []
         if testdef.requires:
-            t.devices = self.rig.info.find(**testdef.requires)
-            if not t.devices:
+            devices = matching_devices(self.rig.info, testdef, self.cards)
+            if not devices:
                 req = describe_requires(testdef.requires)
                 counts[SKIP] = 1
-                self.say(f"{testdef.name:<32} skip (no device with {req})")
+                self.say(f"{testdef.name:<32} skip (no device with {req}"
+                         f"{' among --card ' + ', '.join(self.cards) if self.cards else ''})")
                 return counts
-            t.device = t.devices[0]
         if testdef.needs_dma and not self.rig.info.dma:
             counts[SKIP] = 1
             self.say(f"{testdef.name:<32} skip (no DMA region)")
             return counts
+        if not devices or not (self.per_card or len(devices) > 1):
+            self.run_on(testdef, devices[0] if devices else None, devices, counts)
+            return counts
 
+        for first in devices:
+            name = card_dir_name(first)
+            if name not in self.card_results:
+                self.card_results[name] = ResultsDir(os.path.join(self.results_dir, name), first)
+            self.current = self.card_results[name]
+            card_counts = self.current.summary[testdef.name] = dict.fromkeys(OUTCOMES, 0)
+            try:
+                # A crash on the card before may have rebooted the rig: look the device up again
+                now = matching_devices(self.rig.info, testdef, self.cards)
+                dev = next((d for d in now if card_dir_name(d) == name), None)
+                if dev is None:
+                    card_counts[ERROR] += 1
+                    self.record(testdef, None, ERROR, message=f"{card_label(first)} is no longer on the bus")
+                else:
+                    self.run_on(testdef, dev, now, card_counts, label=card_label(dev))
+            finally:
+                self.current = self.run_results
+                for k, v in card_counts.items():
+                    counts[k] += v
+        return counts
+
+    def run_on(self, testdef, device, devices, counts, label=""):
+        """Run a test's cases on one device, adding to counts."""
+        head = f"{testdef.name:<32} " + (f"{label}  " if label else "")
+        selected = self.only.get(testdef.name, None) if self.only else None
+        t = Context(self.rig, testdef, self.seed)
+        t.boot = self.boot_state
+        t.device, t.devices = device, devices
         if testdef.reboot == "test":
             self.rig.reboot()
             self.ensure_boot()
@@ -321,12 +420,12 @@ class Runner:
             counts[CRASH] += 1
             self.record(testdef, None, CRASH, t, message=f"during setup: {e}")
             self.recover(testdef, t)
-            return counts
+            return
         except Exception as e:
             counts[ERROR] += 1
             self.record(testdef, None, ERROR, t, message=f"during setup: {e!r}",
                         traceback=traceback.format_exc())
-            return counts
+            return
 
         for case in cases:
             if selected is not None and str(case) not in selected:
@@ -337,15 +436,13 @@ class Runner:
                 self.run_setup(testdef, t)
             outcome = self.run_case(testdef, t, case)
             counts[outcome] += 1
-        self.say(f"{testdef.name:<32} " + ", ".join(f"{counts[o]} {o}" for o in OUTCOMES if counts[o])
-                 if any(counts.values()) else f"{testdef.name:<32} no cases")
-        return counts
+        self.say(head + (", ".join(f"{counts[o]} {o}" for o in OUTCOMES if counts[o]) or "no cases"))
 
     def run_case(self, testdef, t, case):
         try:
             return self._run_case(testdef, t, case)
         finally:
-            self.write_results(testdef, case, t)
+            self.current.write_results(testdef, case, t)
 
     def _run_case(self, testdef, t, case):
         t._begin_case(case)
@@ -405,6 +502,7 @@ def main(argv=None):
     ap.add_argument("--host")
     ap.add_argument("--port", type=int)
     ap.add_argument("--only", action="append", metavar="NAME[:CASE]")
+    ap.add_argument("--card", action="append", default=[], metavar="CARD")
     ap.add_argument("--seed", type=int)
     ap.add_argument("--results")
     ap.add_argument("--list", action="store_true")
@@ -431,12 +529,28 @@ def main(argv=None):
 
     results = o.results or os.path.join("results", datetime.datetime.now().strftime("%Y%m%d-%H%M%S"))
     rig = Rig(o.host, o.port)
-    runner = Runner(rig, results, o.seed, only, boot_hooks=hooks)
+    for wanted in o.card:
+        if not any(matches_card(d, wanted) for d in rig.info.devices):
+            fitted = ", ".join(card_label(d) for d in rig.info.devices if d.is_display)
+            rig.close()
+            ap.error(f"--card {wanted}: no such device in the rig (display devices: {fitted or 'none'})")
+    matches = [matching_devices(rig.info, t, o.card) for t in tests if t.requires]
+    per_card = any(len(m) > 1 for m in matches)
+    fitted = {card_dir_name(d): d for m in matches for d in m}
+    if o.record and per_card:
+        rig.close()
+        ap.error("--record takes one card at a time; pick it with --card: "
+                 + ", ".join(card_label(d) for d in fitted.values()))
+    runner = Runner(rig, results, o.seed, only, boot_hooks=hooks, cards=o.card, per_card=per_card)
     if o.record:
         runner.recorder = rig.recorder = Recorder(results, rig)
     info = rig.info
     runner.say(f"rig {rig.host}: agent {info.agent_version}, instance {info.instance}, boot {info.boot_id[:8]}, "
                f"{len(info.devices)} devices{', FAKE MODE' if info.fake else ''}")
+    if per_card:
+        runner.say(f"{len(fitted)} cards, results in {results}/<card>/:")
+        for name, d in fitted.items():
+            runner.say(f"  {name}: {d}")
     start = time.time()
     stopped = None
     try:
@@ -452,20 +566,27 @@ def main(argv=None):
         if runner.recorder:
             runner.recorder.close()
         rig.close()
-    totals = dict.fromkeys(OUTCOMES, 0)
-    for counts in runner.summary.values():
-        for k, v in counts.items():
-            totals[k] += v
-    with open(os.path.join(results, "summary.json"), "w") as f:
-        json.dump({"rig": {"host": rig.host, "boot_id": info.boot_id, "agent": info.agent_version,
-                           "fake": info.fake, "devices": [str(d) for d in info.devices]},
-                   "seed": o.seed, "only": o.only, "seconds": round(time.time() - start, 1),
-                   "boot_hooks": [os.path.relpath(p) for p, _ in hooks], "boot_runs": runner.boot_runs,
-                   "stopped": stopped, "recorded": bool(o.record), "results_logged": runner.results_logged,
-                   "totals": totals, "tests": runner.summary}, f, indent=1)
+    totals = total_counts(runner.summary)
+    common = {"rig": {"host": rig.host, "boot_id": info.boot_id, "agent": info.agent_version,
+                      "fake": info.fake, "devices": [str(d) for d in info.devices]},
+              "seed": o.seed, "only": o.only, "seconds": round(time.time() - start, 1),
+              "boot_hooks": [os.path.relpath(p) for p, _ in hooks], "boot_runs": runner.boot_runs,
+              "stopped": stopped, "recorded": bool(o.record)}
+
+    def write_summary(where, extra, logged, summary):
+        with open(os.path.join(where, "summary.json"), "w") as f:
+            json.dump({**common, **extra, "results_logged": logged, "totals": total_counts(summary),
+                       "tests": summary}, f, indent=1)
+
+    cards = {name: str(r.device) for name, r in runner.card_results.items()}
+    write_summary(results, {"cards": cards} if cards else {}, runner.results_logged, runner.summary)
+    for r in runner.card_results.values():
+        write_summary(r.path, {"card": str(r.device)}, r.results_logged, r.summary)
     runner.say("total: " + ", ".join(f"{totals[k]} {k}" for k in OUTCOMES))
     runner.say(f"results in {results}"
                + (f" ({runner.results_logged} logged values in results.jsonl)" if runner.results_logged else ""))
+    if len(cards) > 1:
+        runner.say(f"where the cards differ: tools/compare_cards.py {results}")
     if o.record:
         runner.say(f"recording in {os.path.join(results, 'stream.txt')} (+ stream.bin)")
     bad = totals[FAIL] + totals[ERROR] + totals[HANG] + totals[CRASH]

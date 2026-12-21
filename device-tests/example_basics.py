@@ -36,6 +36,7 @@ def dma_region_readback(t, case):
 @test(requires=dict(class_code=0x03, vendor=0x1002))
 def ati_card_present(t):
     """Skipped unless an ATI display card is fitted. Shows how a card test
-    gets its device: t.device is the first match, t.devices all of them."""
+    gets its device: t.device is the card being tested (the test runs once on
+    each that matches), t.devices all of them."""
     t.note(f"testing {t.device}")
     t.check("vendor via config space", expected=0x1002, actual=t.rig.cfg_read(t.device.bdf, 0, 2))

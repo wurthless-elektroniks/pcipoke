@@ -20,8 +20,10 @@ Options for @test:
             tuples.
   requires  device filter as for Info.find (vendor, device, class_code, bdf);
             vendor and device may be a collection of IDs, so a test common to
-            several models names them all; the test is skipped when nothing
-            matches. t.device is the first match.
+            several models names them all. With several matching cards fitted the
+            test runs on each in turn, with the same cases and random inputs:
+            t.device is the card being tested, t.devices all that match. Skipped
+            when nothing matches.
   needs_dma skip unless the rig has a DMA region
   reboot    None, "test" (reset the rig before the test) or "case" (before every case)
   seed      base for t.rng; a case's generator depends only on (seed, test, case),
