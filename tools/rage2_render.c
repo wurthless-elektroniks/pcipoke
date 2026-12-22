@@ -12,8 +12,8 @@
  *           texel past their level's texels (a map whose short side has run out: what lies there decides them)
  *
  * What it knows: 2D fills, VRAM copies left to right and host data, as the Mac OS driver uses them; trapezoids and lines,
- * shaded or textured, Z, alpha mask, the four light functions, fog, blending, dithering. Not: other mixes, trajectories
- * and patterns, the front-end scaler, colour compare. A CL8 texture shows the entries written to TEX_PALETTE, which on the
+ * shaded or textured, Z, alpha mask, colour compare, the four light functions, fog, blending, dithering, DP_MIX. Not:
+ * trajectories and patterns, the front-end scaler. A CL8 texture shows the entries written to TEX_PALETTE, which on the
  * card takes DAC_CNTL bit 11.
  */
 #include <stdint.h>
@@ -33,7 +33,7 @@ enum {
     TRAIL_BRES_INC = 0x13c, TRAIL_BRES_DEC = 0x140, Z_OFF_PITCH = 0x148, Z_CNTL = 0x14c, SRC_OFF_PITCH = 0x180,
     SRC_Y_X = 0x18c, TEX_0_OFF = 0x1c0, SCALE_3D_CNTL = 0x1fc, HOST_DATA0 = 0x200, HOST_DATA7 = 0x21c,
     SC_LEFT_RIGHT = 0x2a8, SC_TOP_BOTTOM = 0x2b4, DP_FRGD_CLR = 0x2c4, DP_WRITE_MASK = 0x2c8, DP_PIX_WIDTH = 0x2d0,
-    DP_SRC = 0x2d8, S_REGS = 0x340, T_REGS = 0x358, TEX_SIZE_PITCH = 0x370, TEX_PALETTE = 0x37c,
+    DP_MIX = 0x2d4, DP_SRC = 0x2d8, CLR_CMP_CLR = 0x300, CLR_CMP_MASK = 0x304, CLR_CMP_CNTL = 0x308, S_REGS = 0x340, T_REGS = 0x358, TEX_SIZE_PITCH = 0x370, TEX_PALETTE = 0x37c,
     Z_X_INC = 0x3e4, Z_Y_INC = 0x3e8, Z_START = 0x3ec
 };
 static const int COLOUR[4][3] = {{0x3c0, 0x3c4, 0x3c8}, {0x3cc, 0x3d0, 0x3d4}, {0x3d8, 0x3dc, 0x3e0}, {0x3f0, 0x3f4, 0x3f8}};
@@ -84,6 +84,47 @@ static int scissored(int x, int y)
 
 /* ------------------------------------------------------------------ 2D: fills, copies, host data */
 
+/* ------------------------------------------------------------------ colour compare and DP_MIX */
+
+enum { KEY_DST, KEY_SRC, KEY_TEXEL };           /* CLR_CMP_CNTL 25:24; 3 never drops anything */
+
+/* does colour compare drop the pixel? */
+static int key(int function, uint32_t v, uint32_t mask)
+{
+    int equal = !((v ^ REG(CLR_CMP_CLR)) & REG(CLR_CMP_MASK) & mask);
+    return function == 1 || function == 3 || ((function | 2) == 6 && !equal) || ((function | 2) == 7 && equal);
+}
+
+/* the compare with the destination or with the pixel to be written, both in the surface's own format */
+static int surface_key(uint32_t out, uint32_t old, int n)
+{
+    int source = REG(CLR_CMP_CNTL) >> 24 & 3;
+    return source < KEY_TEXEL && key(REG(CLR_CMP_CNTL) & 7, source == KEY_SRC ? out : old, n == 4 ? ~0u : (1u << 8 * n) - 1);
+}
+
+/* the foreground mix, 7 (the source) if the stream never sets it */
+static uint32_t mix(uint32_t s, uint32_t d)
+{
+    switch (REG(DP_MIX) >> 16 & 31) {
+    case 0: return ~d;
+    case 1: return 0;
+    case 2: return ~0u;
+    case 3: return d;
+    case 4: return ~s;
+    case 5: return d ^ s;
+    case 6: return ~d ^ s;
+    case 8: return ~d | ~s;
+    case 9: return d | ~s;
+    case 10: return ~d | s;
+    case 11: return d | s;
+    case 12: return d & s;
+    case 13: return ~d & s;
+    case 14: return d & ~s;
+    case 15: return ~d & ~s;
+    default: return s;
+    }
+}
+
 static struct { int busy, x, y, width, height, column, row; } host;
 
 static void put(int x, int y, uint32_t v)
@@ -91,8 +132,9 @@ static void put(int x, int y, uint32_t v)
     int n = bytes(REG(DP_PIX_WIDTH) & 15);
     if (scissored(x, y))
         return;
-    uint32_t at = surface(DST_OFF_PITCH, x, y, n), mask = REG(DP_WRITE_MASK);
-    poke(at, n, (peek(at, n) & ~mask) | (v & mask));
+    uint32_t at = surface(DST_OFF_PITCH, x, y, n), mask = REG(DP_WRITE_MASK), old = peek(at, n);
+    if (!surface_key(v, old, n))
+        poke(at, n, (old & ~mask) | (mix(v, old) & mask));
 }
 
 static void host_data(uint32_t v)
@@ -139,8 +181,7 @@ static int between(int p, int q, int f, int n)
     return ((p * (n - f) >> shift) + (q * f >> shift) + 1) >> 1;
 }
 
-/* the 8 bits of a colour or alpha accumulator, 9 integer bits, clamped. [?] where between 0x12c and 0x1f8 "past 255" turns
- * into "below 0" */
+/* the 8 bits of a colour or alpha accumulator, 9 integer bits, clamped: 0x100 to 0x17f is past 255, the rest below 0 */
 static int component(int c)
 {
     int v = c >> 16 & 511;
@@ -152,6 +193,7 @@ static int component(int c)
 static uint32_t cntl;                                   /* SCALE_3D_CNTL */
 static int texel_code, log2_width, log2_max, log2_height;
 static int mask_bit;                                    /* of the last texel read */
+static int texel_key;                                   /* it makes colour compare drop the pixel */
 static int weight_alpha;                                /* TEX_BLEND_FCN 3's alpha, -1 otherwise */
 static int outside;                                     /* a texel read past its level's texels */
 
@@ -224,33 +266,41 @@ static void texel(int level, int u, int v, int c[4])
     default:
         c[0] = widen(t >> 10 & 31, 5), c[1] = widen(t >> 5 & 31, 5), c[2] = widen(t & 31, 5), c[3] = t >> 15 ? 255 : 0;
     }
+    /* Colour compare takes the colour widened to 8 bits (CL8: the palette's) and 255 for the alpha. Function 2, "never" with
+     * the other sources, is "always" here. */
+    int function = REG(CLR_CMP_CNTL) & 7;
+    texel_key = (REG(CLR_CMP_CNTL) >> 24 & 3) == KEY_TEXEL
+        && (function == 2 || key(function, 0xff000000 | (uint32_t)c[0] << 16 | c[1] << 8 | c[2], ~0u));
 }
 
-/* The whole map is 2^26 in S and in T: only the low 26 bits count. c: colour, alpha, the mask's bit. */
-static void nearest(int level, int s, int t, int c[5])
+/* The whole map is 2^26 in S and in T: only the low 26 bits count. c: colour, alpha, the mask's bit, colour compare's verdict. */
+static void nearest(int level, int s, int t, int c[6])
 {
     int shift = 26 - (log2_max - level);
     texel(level, (s & 0x3ffffff) >> shift, (t & 0x3ffffff) >> shift, c);
-    c[4] = mask_bit;
+    c[4] = mask_bit, c[5] = texel_key;
 }
 
-/* Eighths of a texel, down first, then across; alpha isn't filtered: it's the nearest texel's. The neighbours come from the
- * coordinate before it's masked: half a texel back from 0 is -1, which past a map's short side reads far outside it. */
-static void bilinear(int level, int s, int t, int c[5])
+/* Eighths of a texel, down first, then across; alpha isn't filtered: it's the nearest texel's. With SCALE_3D_CNTL bit 9 colour
+ * compare goes by the nearest texel, without it any of the four drops the pixel. The neighbours come from the coordinate before it's masked: half a texel back from 0 is -1, which past a map's short side reads far outside it. */
+static void bilinear(int level, int s, int t, int c[6])
 {
-    int shift = 26 - (log2_max - level), a[5], b[5], d[5], e[5], near[5];
+    int shift = 26 - (log2_max - level), a[4], b[4], d[4], e[4], near[6], any;
     nearest(level, s, t, near);
     s = (s & 0x3ffffff) - (1 << (shift - 1)), t = (t & 0x3ffffff) - (1 << (shift - 1));
     int u = s >> shift, v = t >> shift, across = s >> (shift - 3) & 7, down = t >> (shift - 3) & 7;
-    texel(level, u, v, a), texel(level, u + 1, v, b), texel(level, u, v + 1, d), texel(level, u + 1, v + 1, e);
+    texel(level, u, v, a), any = texel_key;
+    texel(level, u + 1, v, b), any |= texel_key;
+    texel(level, u, v + 1, d), any |= texel_key;
+    texel(level, u + 1, v + 1, e), any |= texel_key;
     for (int k = 0; k < 3; k++)
         c[k] = between(between(a[k], d[k], down, 8), between(b[k], e[k], down, 8), across, 8);
-    c[3] = near[3], c[4] = near[4];
+    c[3] = near[3], c[4] = near[4], c[5] = cntl >> 9 & 1 ? near[5] : any;
 }
 
 /* The texel's colour and alpha at S, T; the alpha the mask looks at is returned. step is the largest of the four steps, S
  * and T, to the next pixel and to the next row. */
-static int sample(int s, int t, int step, int c[5])
+static int sample(int s, int t, int step, int c[6])
 {
     int one = 1 << (26 - log2_max), function = cntl >> 26 & 3, linear = cntl >> 25 & 1, levels = cntl >> 24 & 1 ? 0 : log2_max;
     int level = 0;
@@ -274,7 +324,7 @@ static int sample(int s, int t, int step, int c[5])
     int eighth = level < levels ? (int)(8 * (step - ((long long)one << level)) / ((long long)one << level)) : 0;
     int weight = eighth ? 2 * eighth - 1 : 0;           /* of 16 */
     if (function == 1) {
-        int next[5];
+        int next[6];
         nearest(level, s, t, c);
         if (weight) {
             nearest(level + 1, s, t, next);
@@ -341,9 +391,9 @@ static void pixel(int x, int y, const int colour[4], int z, int s, int t, int st
     c[0] = shade[0], c[1] = shade[1], c[2] = shade[2], alpha = shade[3];
 
     if ((cntl >> 6 & 3) == 2) {
-        int tx[5], map_alpha = cntl >> 30 & 1, masking = cntl >> 28 & 1, light = cntl >> 22 & 3;
+        int tx[6], map_alpha = cntl >> 30 & 1, masking = cntl >> 28 & 1, light = cntl >> 22 & 3;
         int mask = sample(s, t, step, tx);
-        if (mask < 0)
+        if (mask < 0 || tx[5])
             drawn = 0;
         else if (map_alpha && masking && !(cntl >> 29 & 1) && !mask)
             drawn = 0;
@@ -381,9 +431,9 @@ static void pixel(int x, int y, const int colour[4], int z, int s, int t, int st
     }
     walked++;
     read_outside += outside, outside = 0;
-    if (drawn) {
+    if (drawn && !surface_key(out, old, n)) {
         uint32_t mask = REG(DP_WRITE_MASK);
-        poke(at, n, (old & ~mask) | (out & mask));
+        poke(at, n, (old & ~mask) | (mix(out, old) & mask));
         if (zc & 0x100)
             poke(z_at, 2, z);
     }
@@ -557,7 +607,7 @@ static void line(uint32_t length)
         int minor = error > 0 || (error == 0 && at_zero);
         error = sext(error + (minor ? dec : inc), 18);
         if (minor)
-            error = sext(error + (error > 0 ? dec : inc), 18);
+            error = sext(error + (error > 0 || (error == 0 && at_zero) ? dec : inc), 18);
         if (minor || !steep) {
             x = sext(x + right, 13), step_planes(&p, 1, 0);
             next_column(&s), next_column(&t);
@@ -604,6 +654,7 @@ int main(int argc, char **argv)
     if ((argc != 4 && argc != 5) || !(f = fopen(argv[1], "rb")))
         return 2;
     iic = atoi(argv[3]);
+    REG(DP_MIX) = 0x00070007;
     while (fread(record, 8, 1, f) == 1) {
         if (record[0] >> 31)
             vram[record[0] & (VRAM - 1)] = record[1];

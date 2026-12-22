@@ -1,5 +1,5 @@
 // MAME's atirage_render.cpp driven like pcipoke's tools/rage2_render.c: same command line, same 2D and register handling,
-// the 3D through the renderer (built against mock/, the stand-ins for MAME's headers).
+// the 3D and the front-end scaler through the renderer (built against mock/, the stand-ins for MAME's headers).
 //   harness STREAM OUT CARD [START]      env ATR_FAST=1: fast carry mode; ATR_SWAP=1: MAME's byte order
 #include "emu.h"
 #include "atirage_render.h"
@@ -34,8 +34,10 @@ static void put(int x, int y, u32 v)
 {
 	int n = bytes(REG(0x2d0) & 15);
 	if (scissored(x, y)) return;
-	u32 at = surface(0x100, x, y, n), mask = REG(0x2c8);
-	poke(at, n, (peek(at, n) & ~mask) | (v & mask));
+	// MAME's 2D engine is in atirage.cpp, which isn't built here: this does what its dst_pixel() does
+	u32 at = surface(0x100, x, y, n), mask = REG(0x2c8), old = peek(at, n), source = REG(0x308) >> 24 & 3;
+	if (source < ATIRAGE_KEY_TEXEL && atirage_key(REG(0x308), source ? v : old, REG(0x300), REG(0x304) & (n == 4 ? ~0u : (1u << 8 * n) - 1))) return;
+	poke(at, n, (old & ~mask) | (atirage_mix(REG(0x2d4) >> 16, v, old) & mask));
 }
 static void host_data(u32 v)
 {
@@ -68,6 +70,8 @@ int main(int argc, char **argv)
 	if (argc == 5 && (!(f = fopen(argv[4], "rb")) || fread(vram.data(), 1, VRAM, f) != VRAM || fclose(f))) return 2;
 	if (!(f = fopen(argv[1], "rb"))) return 2;
 	iic = atoi(argv[3]);
+	REG(0x2d4) = 0x00070007;                    // a stream may leave the mix and DAC_CNTL to the harness
+	REG(0x0c4) = 0x800;
 	bool const fast = getenv("ATR_FAST") && atoi(getenv("ATR_FAST"));
 	bool const swap = getenv("ATR_SWAP") && atoi(getenv("ATR_SWAP"));
 	running_machine machine;
@@ -77,22 +81,34 @@ int main(int argc, char **argv)
 	while (fread(rec, 8, 1, f) == 1) {
 		if (rec[0] >> 31) { r.wait(); vram[rec[0] & (VRAM - 1)] = rec[1]; continue; }
 		u32 off = rec[0] & 0x3fc, v = rec[1];
+		if (off == 0x1ec) off = 0x350;              // three registers with two addresses
+		if (off == 0x1f0) off = 0x3c0;
+		if (off == 0x1f4) off = 0x3cc;
 		if (off >= 0x200 && off <= 0x21c) { r.wait(); host_data(v); continue; }
 		if (!(REG(0x1fc) >> 6 & 3)) {
-			static const u32 prot[] = { 0x3c8, 0x3d4, 0x3e0, 0x3f8, 0x3ec, 0x34c, 0x350, 0x354, 0x364, 0x368, 0x36c };
+			static const u32 prot[] = { 0x3c8, 0x3d4, 0x3e0, 0x3f8, 0x3ec, 0x34c, 0x350, 0x354, 0x364, 0x368, 0x36c, 0x1f8 };
 			bool p = false;
 			for (u32 o : prot) p |= off == o;
 			if (p) continue;
 		}
 		REG(off) = v;
+		if (off == 0x350) REG(0x1ec) = v;           // as atirage.cpp keeps them
+		bool const scaling = (REG(0x1fc) >> 6 & 3) == 1 && (REG(0x2d8) >> 8 & 7) == 5;
 		switch (off) {
 		case 0x10c: dst_y_x_2d = v; [[fallthrough]];
 		case 0x134: REG(0x104) = v >> 16 & 0x3fff; REG(0x108) = v & 0x7fff; break;
 		case 0x2a8: REG(0x2a0) = v & 0x1fff; REG(0x2a4) = v >> 16 & 0x1fff; break;
 		case 0x2b4: REG(0x2ac) = v & 0x7fff; REG(0x2b0) = v >> 16 & 0x7fff; break;
 		case 0x37c: palette[v >> 24] = v & 0xffffff; r.palette_changed(); break;
-		case 0x118: r.wait(); rectangle_2d(v); break;
-		case 0x120: r.draw(regs, v, 0x800, 0xff, !fast); kicks++; break;
+		case 0x118:
+			REG(0x110) = v >> 16 & 0x3fff; REG(0x114) = v & 0x7fff;
+			if (scaling) r.scale(regs, REG(0x0c4), 0xff, !fast);
+			else { r.wait(); rectangle_2d(v); }
+			break;
+		case 0x11c: REG(0x104) = v & 0x3fff; REG(0x110) = v >> 16 & 0x3fff; [[fallthrough]];
+		case 0x110: if (scaling) r.scale(regs, REG(0x0c4), 0xff, !fast); break;
+		case 0x330: REG(0x130) = v & 0xffff; break;
+		case 0x120: r.draw(regs, v, REG(0x0c4), 0xff, !fast); kicks++; break;
 		}
 	}
 	r.wait();

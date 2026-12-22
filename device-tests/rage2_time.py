@@ -10,7 +10,7 @@ else the 3D engine does with a pixel, and the 2D engine's fills and copies:
                       driver's usual modes with Z
   rage2_time_cut      the same modes for pixels outside the scissor
   rage2_time_width    spans of 1 to 64 pixels, and rows without any: what a row costs
-  rage2_time_2d       fills and screen to screen copies
+  rage2_time_2d       fills, screen to screen copies and the front-end scaler
 
 How a time is taken: a plug, a long walk outside the scissor, is started and its reply noted. While it runs, a second
 batch queues the mode's state and n draws behind it and waits for idle. So sending the draws costs nothing, and the
@@ -154,6 +154,12 @@ TWO_D = {
     "copy_555": dict(op="copy"),
     "copy_8888": dict(op="copy", fmt="8888"),
     "fill_555_16": dict(op="fill", width=16),
+    # the front-end scaler (rage2_scaler.py): a source at 3 MB drawn at its own size, and doubled as a game's half-size
+    # picture is
+    "scale_1to1_555": dict(op="scale", rows=480),
+    "scale_double_555": dict(op="scale", rows=480, zoom=2),
+    "scale_double_8888": dict(op="scale", rows=480, zoom=2, fmt="8888"),
+    "scale_double_nearest_555": dict(op="scale", rows=480, zoom=2, nearest=True),
 }
 
 
@@ -202,7 +208,7 @@ def _edges(w):
 
 
 def _state(w, c, cut, offsets):
-    """Everything a mode's draws need; each then takes two writes (_kick)."""
+    """Everything a mode's draws need; each then takes the writes of _kick()."""
     fmt = c.get("fmt", "555")
     if "op" in c:
         w.regs_(((M.SCALE_3D_CNTL, 0), (M.Z_CNTL, 0), (M.DST_OFF_PITCH, M.off_pitch(SURF, PITCH)),
@@ -210,6 +216,12 @@ def _state(w, c, cut, offsets):
                  (M.DP_SRC, 0x300 if c["op"] == "copy" else 0x100), (M.DP_FRGD_CLR, 0x00C0A080), (M.CLR_CMP_CNTL, 0),
                  (M.SC_LEFT_RIGHT, lr(0, PITCH - 1)), (M.SC_TOP_BOTTOM, tb(0, 16383)), (M.GUI_TRAJ_CNTL, 3), (M.SRC_CNTL, 0),
                  (M.SRC_OFF_PITCH, M.off_pitch(ZBUF, PITCH)), (SRC_Y_X, 0), (M.SRC_WIDTH1, PITCH), (M.SRC_HEIGHT1, 1024)))
+        if c["op"] == "scale":
+            zoom = c.get("zoom", 1)
+            w.regs_(((M.DP_SRC, 0x500), (M.DP_PIX_WIDTH, FMT[fmt] << 28 | FMT[fmt] * 0x10101),
+                     (M.SCALE_3D_CNTL, M.SCALE_FCN_1 | 1 | (0x100 if c.get("nearest") else 0)), (M.SCALE_OFF, TEX),
+                     (M.SCALE_WIDTH, PITCH // zoom), (M.SCALE_HEIGHT, c["rows"] // zoom), (M.SCALE_PITCH, PITCH),
+                     (M.SCALE_X_INC, 0x10000 // zoom), (M.SCALE_Y_INC, 0x10000 // zoom), (M.RED_START, 0)))
         return
     M.trap_state(w, SURF, PITCH, lr(0, PITCH - 1), tb(0, _shape(c, cut)[4]))
     step, cntl = c.get("step"), c.get("cntl", POINT if "step" in c else SHADE)
@@ -234,11 +246,12 @@ def _state(w, c, cut, offsets):
 
 
 def _kick(c, cut):
-    """The two writes of a draw. Nothing else changes from one to the next: the colours and Z have no increments,
+    """The writes of a draw, two or (the scaler, whose start down moves on) three. Nothing else changes from one to the next: the colours and Z have no increments,
     and S and T carry on, which wraps round the map at the same steps."""
     lead, trail, rows, _, _ = _shape(c, cut)
     if "op" in c:
-        return (M.DST_Y_X, yx(0, 0)), (M.DST_HEIGHT_WIDTH, lr(rows, trail))
+        start = ((M.SCALE_VACC, 0),) if c["op"] == "scale" else ()
+        return *start, (M.DST_Y_X, yx(0, 0)), (M.DST_HEIGHT_WIDTH, lr(rows, trail))
     return ((M.DST_Y_X_ALIAS, yx(lead, 100 if cut else 0)),
             (M.DST_BRES_LNTH, M.LOAD_TRAIL | (trail & 0x7FFF) << 16 | M.DRAW_TRAP | rows))
 
@@ -260,7 +273,7 @@ def _time(card, c, cut, offsets, n):
         _state(w, c, cut, offsets)
         kick = _kick(c, cut)
         for i in range(n):
-            if not i % 4:
+            if not i % (8 // len(kick)):
                 poll()
             for off, value in kick:
                 w.b.write(w.regs + off, value & 0xFFFFFFFF)

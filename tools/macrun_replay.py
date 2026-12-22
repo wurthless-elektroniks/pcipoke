@@ -71,6 +71,9 @@ def stream(c):
         out += [upload(offset, data) for offset, data in vram.get(i, ())]
         tag, value = struct.unpack_from("<HI", ops, 6 * i)
         assert not tag & 0x1000, "a byte-wide write"
+        # colour compare on CL8: the runs drew one arbitrary palette entry for every texel, which wasn't the key
+        if tag & 0x3FC == 0x308 and "cl8" in c["id"]:
+            value = 0
         out.append(write(tag & 0x3FC, value))
     return b"".join(out)
 

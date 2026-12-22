@@ -153,18 +153,6 @@ def bands(size, ramp):
              ramp == "xy_back")]
 
 
-class Recorder(M.Writer):
-    """A writer that also keeps what it writes."""
-
-    def __init__(self, w):
-        super().__init__(w.b, w.regs)
-        self.log = []
-
-    def reg(self, off, value, width=4):
-        super().reg(off, value, width)
-        self.log.append((off, value & 0xFFFFFFFF))
-
-
 def _case(t, c):
     fmt, dst, (width, height) = c.get("fmt", "8888"), c.get("dst", "8888"), c.get("size", (64, 64))
     cntl = c.get("raw_cntl", TEXTURE | c.get("cntl", 0))
@@ -183,7 +171,7 @@ def _case(t, c):
         w.b.write_block(card.ap + TEX, maps, 4)
         if fmt == "cl8":
             w.b.write(card.regs + DAC_CNTL, c["dac_cntl"], 4)
-        w = Recorder(w)
+        w = M.Recorder(w)
         M.trap_state(w, SURF, WIDTH, lr(0, WIDTH - 1), tb(0, rows - 1))
         w.regs_(((M.DP_PIX_WIDTH, TEXEL_CODES[fmt] << 28 | M.PIX_3D_DRIVER & 0x0FFFFFF0 | TEXEL_CODES[dst]),
                  (M.DP_WRITE_MASK, 0xFFFFFFFF), (M.DP_FRGD_CLR, FOG_COLOUR), (M.SCALE_3D_CNTL, cntl),

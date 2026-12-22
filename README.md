@@ -6,7 +6,7 @@ on an x86 PC with a super minimalist Linux installation, a client which connects
 to the agent over good ol' TCP/IP, and test suites both against the harness
 (agent/server aspect) and the devices you wish to test.
 
-I had been discussing this with Claude (Opus 5.5) for a while because I was planning
+I had been discussing this with Claude (Opus 5.5 and 5.6) for a while because I was planning
 an ATI Rage 128 implementation for MAME, so I could at least play around with the
 G3 Blue and White. The implementation that is on the yosemite-slop branch in my MAME
 fork mostly was based off 86Box and what drivers were available. However it became

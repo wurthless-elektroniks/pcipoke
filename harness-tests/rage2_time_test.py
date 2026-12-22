@@ -24,7 +24,7 @@ import rage2_time_report as rep  # noqa: E402
 from pcipoke.runner import Runner, load_tests  # noqa: E402
 
 failures = 0
-QUEUE = 20                      # draws the FIFO holds, two writes each
+QUEUE = 20                      # draws the FIFO holds
 
 
 def check(cond, what):
@@ -129,7 +129,7 @@ def main():
             c = {"rage2_time_shade": g["SHADED"], "rage2_time_tex": g["TEXTURED"], "rage2_time_cut": g["CUT"],
                  "rage2_time_width": g["WIDTHS"], "rage2_time_2d": g["TWO_D"]}[test][case]
             cntl = c.get("cntl", g["POINT"] if "step" in c else g["SHADE"])
-            regs = {0x2D8: 0x300 if c.get("op") == "copy" else 0x100} if "op" in c else {0x1FC: cntl, 0x14C: c.get("z", 0)}
+            regs = {0x1FC: 0x41} if c.get("op") == "scale" else {0x2D8: 0x300 if c.get("op") == "copy" else 0x100} if "op" in c else {0x1FC: cntl, 0x14C: c.get("z", 0)}
             want = 3 + m["row_pixels"] * cost(regs, test == "rage2_time_cut")
             if abs(m["row"] / want - 1) > 0.01:
                 off.append((test, case, m["row"], want))

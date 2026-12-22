@@ -8,6 +8,7 @@ scaler set-ups follow the Mac OS RAVE driver's streams (macrun) and 86Box's mode
 they're a guess.
 """
 import struct
+import zlib
 
 from pcipoke import AgentError, RigLost
 
@@ -118,6 +119,18 @@ class Writer:
         self.pending = 0
 
 
+class Recorder(Writer):
+    """A writer, made from another, that also keeps what it writes: log, [(offset, value)]."""
+
+    def __init__(self, w):
+        super().__init__(w.b, w.regs)
+        self.log = []
+
+    def reg(self, off, value, width=4):
+        super().reg(off, value, width)
+        self.log.append((off, value & 0xFFFFFFFF))
+
+
 def ready(t):
     """_boot.py's record of the card's bring-up (card["gu_init"]) if it ran and its VRAM test
     passed, else None. vram_bytes is the size the bring-up found."""
@@ -187,6 +200,85 @@ class Card:
         t.result("stuck", stuck, cleared=None)
         self.rig.reboot()
         raise RigLost("rebooted the rig: the engine stayed busy after an engine reset")
+
+
+DAC_W_INDEX, DAC_DATA, DAC_R_INDEX, DAC_CNTL = 0x0C0, 0x0C1, 0x0C3, 0x0C4
+DAC_8BIT, DAC_CL8_INDEX = 0x100, 0x800      # DAC_CNTL: 8 bits a channel; CL8 texels index the palette
+
+
+class ScreenPalette:
+    """The DAC's palette, which is also the texture palette, and DAC_CNTL: read at the start of a with block and put back at its
+    end, in 8-bit mode (in 6-bit mode the low 2 bits would get lost)."""
+
+    def __init__(self, card):
+        self.card = card
+
+    def read(self):
+        """768 bytes, as DAC_CNTL has them read."""
+        def go(w):
+            w.b.write(w.regs + DAC_R_INDEX, 0, 1)
+            return [w.b.read(w.regs + DAC_DATA, 1) for _ in range(768)]
+        return [v.value for v in self.card.run(go)[0]]
+
+    def load(self, values):
+        """768 bytes through the DAC's ports, bit 11 clear."""
+        def go(w):
+            w.b.write(w.regs + DAC_CNTL, self.cntl & ~DAC_CL8_INDEX | DAC_8BIT, 4)
+            w.b.write(w.regs + DAC_W_INDEX, 0, 1)
+            for v in values:
+                w.b.write(w.regs + DAC_DATA, v, 1)
+        self.card.run(go)
+
+    def colours(self, colours):
+        self.load([v >> s & 255 for v in colours for s in (16, 8, 0)])
+
+    def __enter__(self):
+        self.card.engine_reset()
+        self.cntl = self.card.r(DAC_CNTL)
+        self.card.rig.write32(self.card.regs + DAC_CNTL, self.cntl & ~DAC_CL8_INDEX | DAC_8BIT)
+        self.old = self.read()
+        return self
+
+    def __exit__(self, *_):
+        self.load(self.old)
+        self.card.rig.write32(self.card.regs + DAC_CNTL, self.cntl)
+
+
+def recorded(card, uploads, draw, surfaces, prep=None):
+    """Draw something so that a report can draw it again: uploads, [(VRAM offset, bytes)], then an engine reset (the dither
+    carry starts at 0) and draw(w), whose writes are kept; then read surfaces, [(VRAM offset, length)]. Saves writes.zlib,
+    uploads.zlib and surfaces.zlib (each in one piece, their places in the "layout" result). prep(w) goes before the reset.
+    Returns what draw returned, or None if the engine got stuck."""
+    t = card.t
+    t.result("layout", dict(uploads=[[at, len(data)] for at, data in uploads], surfaces=[list(s) for s in surfaces]))
+
+    def before(w):
+        base_state(w)
+        w.drain()
+        for at, data in uploads:
+            w.b.write_block(card.ap + at, data + bytes(-len(data) % 4), 4)
+        if prep:
+            prep(w)
+
+    def build(w):
+        w = Recorder(w)
+        out = draw(w)
+        w.drain()
+        return w.log, out
+
+    card.engine_reset()
+    _, stuck = card.run(before)
+    if stuck is None:
+        card.engine_reset()
+        got, stuck = card.run(build)
+    t.result("done", None, stuck=stuck)
+    if stuck is not None:
+        return None
+    log, out = got
+    t.save("writes.zlib", zlib.compress(struct.pack(f"<{2 * len(log)}I", *(v for pair in log for v in pair)), 9))
+    t.save("uploads.zlib", zlib.compress(b"".join(data for _, data in uploads), 6))
+    t.save("surfaces.zlib", zlib.compress(b"".join(t.rig.read_block(card.ap + at, n, 4) for at, n in surfaces), 6))
+    return out
 
 
 def plls(t):
