@@ -230,6 +230,20 @@ summary = json.load(open(os.path.join(tmp, "cli_bad", "summary.json")))
 check(summary["totals"]["fail"] == 2 and summary["tests"]["some_fail"]["pass"] == 2, "summary.json totals")
 check(summary["boot_runs"] == 1 and summary["boot_hooks"], "summary.json records the boot hook runs")
 
+# --opt reaches the tests as t.option(); one no test asks for is pointed out.
+with open(os.path.join(tmp, "opt.py"), "w") as f:
+    f.write("from pcipoke.testing import test\n@test\ndef takes(t):\n"
+            "    t.check('given', 'a=b', t.option('one'))\n    t.check('default', 'x', t.option('two', 'x'))\n")
+sys.stdout = out = io.StringIO()
+try:
+    code_opt = main([os.path.join(tmp, "opt.py"), "--no-boot", "--opt", "one=a=b", "--opt", "typo=1", "--host", "127.0.0.1",
+                     "--port", str(port), "--results", os.path.join(tmp, "cli_opt")])
+finally:
+    sys.stdout = saved
+check(code_opt == 0 and "takes --opt typo\n" in out.getvalue(), "--opt, with a warning for one nothing takes")
+check(json.load(open(os.path.join(tmp, "cli_opt", "summary.json")))["options"] == {"one": "a=b", "typo": "1"},
+      "summary.json records the options")
+
 agent.kill()
 print(f"\n{failures} failure(s)")
 sys.exit(1 if failures else 0)

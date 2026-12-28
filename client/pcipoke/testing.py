@@ -36,6 +36,9 @@ result is written to <results>/results.jsonl whatever the case's outcome, and
 never fails the case. t.save(name, data) writes bytes to <results>/files/. Such
 a case only fails if it can't run (error, hang, crash).
 
+t.option(name, default) is the value given on the command line as --opt NAME=VALUE,
+a string, for choices a suite leaves to the person running it.
+
 A module may define setup(t): the runner calls it before a test's first case
 and again after the rig had to be recovered (reboot, reconnect).
 
@@ -142,6 +145,8 @@ class Context:
         self.device = None
         self.case = None
         self.rng = None
+        self.options = {}           # --opt NAME=VALUE; read them with option()
+        self.options_read = set()
         self._failures = []
         self._notes = []
         self._results = []
@@ -166,6 +171,11 @@ class Context:
         self._notes = []
         self._results = []
         self._files = []
+
+    def option(self, name, default=None):
+        """The --opt NAME=VALUE given for this run (a string), or default."""
+        self.options_read.add(name)
+        return self.options.get(name, default)
 
     def skip(self, reason):
         raise SkipCase(reason)

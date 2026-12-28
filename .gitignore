@@ -5,3 +5,4 @@ agent/pcipoke-agent-fake
 private/
 results/
 harness-tests/selftest
+device-tests/data/rage128_cce*.bin

@@ -44,6 +44,8 @@ Options:
                   device ID (4755); may be given several times. Boot hooks still set
                   up every card
   --seed N        override every test's seed
+  --opt NAME=VALUE   an option for the tests, which read it with t.option(NAME); a
+                  suite's docstring says which it takes; may be given several times
   --results DIR   where to write results (default results/<date-time>)
   --list          list the tests and boot hooks and exit
   --no-boot       don't run boot hooks
@@ -230,11 +232,14 @@ def total_counts(summary):
 
 
 class Runner:
-    def __init__(self, rig, results_dir, seed=None, only=None, out=None, boot_hooks=(), cards=(), per_card=False):
+    def __init__(self, rig, results_dir, seed=None, only=None, out=None, boot_hooks=(), cards=(), per_card=False,
+                 options=None):
         self.rig = rig
         self.results_dir = results_dir
         self.seed = seed
         self.only = only or {}
+        self.options = options or {}    # --opt, for t.option()
+        self.options_read = set()       # the ones some test asked for
         self.out = out or sys.stdout
         self.cards = list(cards)    # --card: which of the matching devices to test
         self.per_card = per_card    # every card in its own directory (main() decides for the whole run)
@@ -408,6 +413,7 @@ class Runner:
         selected = self.only.get(testdef.name, None) if self.only else None
         t = Context(self.rig, testdef, self.seed)
         t.boot = self.boot_state
+        t.options, t.options_read = self.options, self.options_read
         t.device, t.devices = device, devices
         if testdef.reboot == "test":
             self.rig.reboot()
@@ -504,12 +510,17 @@ def main(argv=None):
     ap.add_argument("--only", action="append", metavar="NAME[:CASE]")
     ap.add_argument("--card", action="append", default=[], metavar="CARD")
     ap.add_argument("--seed", type=int)
+    ap.add_argument("--opt", action="append", default=[], metavar="NAME=VALUE")
     ap.add_argument("--results")
     ap.add_argument("--list", action="store_true")
     ap.add_argument("--no-boot", action="store_true")
     ap.add_argument("--record", action="store_true",
                     help="record every command into stream.txt/stream.bin in the results directory")
     o = ap.parse_args(argv)
+    for item in o.opt:
+        if "=" not in item[1:]:
+            ap.error(f"--opt {item}: expected NAME=VALUE")
+    options = dict(item.split("=", 1) for item in o.opt)
 
     tests = load_tests(o.paths)
     hooks = [] if o.no_boot else load_boot_hooks(o.paths)
@@ -541,7 +552,8 @@ def main(argv=None):
         rig.close()
         ap.error("--record takes one card at a time; pick it with --card: "
                  + ", ".join(card_label(d) for d in fitted.values()))
-    runner = Runner(rig, results, o.seed, only, boot_hooks=hooks, cards=o.card, per_card=per_card)
+    runner = Runner(rig, results, o.seed, only, boot_hooks=hooks, cards=o.card, per_card=per_card,
+                    options=options)
     if o.record:
         runner.recorder = rig.recorder = Recorder(results, rig)
     info = rig.info
@@ -569,7 +581,7 @@ def main(argv=None):
     totals = total_counts(runner.summary)
     common = {"rig": {"host": rig.host, "boot_id": info.boot_id, "agent": info.agent_version,
                       "fake": info.fake, "devices": [str(d) for d in info.devices]},
-              "seed": o.seed, "only": o.only, "seconds": round(time.time() - start, 1),
+              "seed": o.seed, "only": o.only, "options": options, "seconds": round(time.time() - start, 1),
               "boot_hooks": [os.path.relpath(p) for p, _ in hooks], "boot_runs": runner.boot_runs,
               "stopped": stopped, "recorded": bool(o.record)}
 
@@ -582,6 +594,9 @@ def main(argv=None):
     write_summary(results, {"cards": cards} if cards else {}, runner.results_logged, runner.summary)
     for r in runner.card_results.values():
         write_summary(r.path, {"card": str(r.device)}, r.results_logged, r.summary)
+    unread = sorted(set(options) - runner.options_read)
+    if unread:
+        runner.say(f"no test that ran takes --opt {', '.join(unread)}")
     runner.say("total: " + ", ".join(f"{totals[k]} {k}" for k in OUTCOMES))
     runner.say(f"results in {results}"
                + (f" ({runner.results_logged} logged values in results.jsonl)" if runner.results_logged else ""))
