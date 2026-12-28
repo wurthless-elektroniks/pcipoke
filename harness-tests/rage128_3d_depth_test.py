@@ -22,10 +22,10 @@ from pcipoke.runner import Runner, load_tests  # noqa: E402
 
 
 class Card(tri.Card):
-    """slope: Z's slopes are cut to multiples of this many 24-bit steps. low: 32-bit Z compares its low byte too."""
+    """slope: Z's slopes are cut to multiples of this many 24-bit steps. low: 32-bit Z compares its low byte too. odd: bit 0 of Z_PITCH_C counts."""
 
-    def __init__(self, slope=0, low=False):
-        self.slope, self.low = slope, low
+    def __init__(self, slope=0, low=False, odd=True):
+        self.slope, self.low, self.odd = slope, low, odd
         super().__init__()
 
     def unpack(self, fmt, d):
@@ -38,7 +38,7 @@ class Card(tri.Card):
         super().triangle(fmt, vs, first, last)
         if not t & 9:
             return
-        base, pitch, width = r[0x1C90], (r[0x1C94] & 0x3FF) * 8, z >> 1 & 3
+        base, pitch, width = r[0x1C90], (r[0x1C94] & (0x3FF if self.odd else 0x3FE)) * 8, z >> 1 & 3
         n, bits, at = ((2, 16, 0), (4, 24, 0), (4, 24, 8), (4, 24, 0))[width]
         pts = [v["at"] for v in vs]
         plane = S.plane(pts, [v["z"] for v in vs])
@@ -102,11 +102,14 @@ def main():
     check(all(v["value"] == 0 for (t, c, w), v in got.items() if t == "test" and "expected" in w), "the Z test")
     check(got["st", "flat0", "texels off"]["value"][0][0] == 0 and len(got["st", "flat0", "texels off"]["value"]) == 1, "texels")
     check(got["rhw", "colour", "across"]["value"][8] in range(got["rhw", "colour", "across"]["straight"][8] - 1, got["rhw", "colour", "across"]["straight"][8] + 2), "colours are straight")
-    failed, got = run(Card(slope=16, low=True))
+    pitches = lambda: [got["pitch", f"{w}-{p}", "pixels a row"]["value"] for w in ("z16", "z24") for p in (4, 5, 6, 7, 80, 81)]          # noqa: E731
+    check(pitches() == [32, 40, 48, 56, 640, 648] * 2, "Z pitches, odd ones too")
+    failed, got = run(Card(slope=16, low=True, odd=False))
     check(not failed, f"the same with a coarse card {str(failed[:1])[:600]}")
     e = got["plane", "steep", "error"]
     check(e["exact"] < e["pixels"] / 4 and min(row[0] for row in e["value"]) < -20, "coarse slopes show")
     check(got["test", "z32-3", "not drawn as expected"]["value"] > 100 and got["test", "z24-3", "not drawn as expected"]["value"] == 0, "and a low byte that counts")
+    check(pitches() == [32, 32, 48, 48, 640, 640] * 2, "and a card that ignores bit 0")
     print(f"\n{pt.failures} failure(s)")
     return 1 if pt.failures else 0
 

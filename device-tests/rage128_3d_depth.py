@@ -14,6 +14,7 @@ the vertices, of 24-bit Z every fourth. This was for finding out how, and for th
   r128_depth_st       the texels that triangles at different distances show
   r128_depth_test     the Z test's functions for 16 and 32 bits
   r128_depth_stencil  the stencil's write mask, and the stencil in the other Z widths
+  r128_depth_pitch    does bit 0 of Z_PITCH_C count?
 
 What run 20261227-182721 says, with the scenes:
 
@@ -23,6 +24,7 @@ What run 20261227-182721 says, with the scenes:
   - Slopes for 16-bit Z are whole multiples of 2^-27, cut downwards, but dz/dx upwards if the edge from the top to the bottom vertex goes left.
   - 32-bit Z has eight more bits from the interpolator, and they count in the test. Z_PIX_WIDTH 3 writes nothing. With the stencil on, 2 and 3 are 24-bit Z with stencil;
     16-bit Z is overwritten with 32-bit words.
+  - Z_PITCH_C counts to the last bit, odd values too (run 20261227-202758).
   - Only texture coordinates follow the perspective. Colours are off by one level in 0.1% of the channels, right beside a step.
   - Positions are cut towards zero, so left of and above the picture too.
 
@@ -374,3 +376,24 @@ def r128_depth_stencil(t, case):
         t.check("stencils", 0, sum(a >> 24 != (f(b >> 24) & mask | b >> 24 & ~mask) for a, b in zip(after, before)))
         return
     t.result("left in the Z buffer", sorted({f"{a:x}" for a in after})[:8], different=len(set(after)))
+
+
+# ------------------------------------------------------------ pitch
+
+@test(requires=RAGE128_GL, cases=[f"{w}-{p}" for w in ("z16", "z24") for p in (4, 5, 6, 7, 80, 81)], seed=1)
+def r128_depth_pitch(t, case):
+    """A rectangle 16 pixels wide at one Z, with a linear Z buffer of this Z_PITCH_C (in units of 8 pixels): how far apart are its rows in memory? 86Box ignores bit 0, because the Windows 98
+    Direct3D driver writes 81 for a buffer it clears at 80. Mac OS X clears and draws at odd pitches."""
+    width, pitch = case.split("-")
+    _, n, bits, _ = WIDTHS[width]
+    units, mask = int(pitch), (1 << bits) - 1
+    rows = min(SIZE, SIZE * SIZE // (units * 8 + 8))
+    vs = [S.vertex(S.ARGB, *v, argb=tag(0)) for tri in quad(0, 0, 16, rows, lambda x, y: .5) for v in tri]
+    _, before, after = depth_run(t, z_state(width, Z_PITCH_C=units) + [S.draw(S.ARGB, vs)], width)
+    written = {i for i, (a, b) in enumerate(zip(after, before)) if (a ^ b) & mask}
+    place = lambda p: {y * p + x for y in range(rows) for x in range(16)}         # noqa: E731
+    # a stored Z that was 0.5 already doesn't show
+    fits = [p for p in range(16, units * 8 + 9) if written <= place(p) and all(after[i] & mask == 1 << bits - 1 for i in place(p))]
+    t.result("pixels a row", fits[0] if len(fits) == 1 else fits, bytes=[p * n for p in fits], rows=rows, bit_0="counts" if fits == [units * 8] else "ignored" if fits == [(units & ~1) * 8] else "?")
+    if not units & 1:
+        t.check("an even pitch", [units * 8], fits)

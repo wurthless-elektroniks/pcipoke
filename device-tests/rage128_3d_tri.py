@@ -41,8 +41,8 @@ Run 20261227-130040 passed all of it. What it says:
   - SCALE_3D_CNTL and MISC_3D_STATE_CNTL_REG share their fields: SCALE_3D_FN, replicate, alpha combine, table fog,
     blending and the alpha test.
   - Only SOLID_COLOR and WINDOW_XY_OFFSET are locked while SCALE_3D_FN is 0.
-  - Culling, flat vertices, the texture slot without mipmaps, perspective and all the vertex formats are as 86Box has
-    them, and inline vertices work in every PIO mode.
+  - Flat shading's first vertex is Direct3D's: v[i] in a strip, v[i + 1] in a fan (r128_tri_prim). 86Box takes others.
+  - Culling, the texture slot without mipmaps, perspective and all the vertex formats are as 86Box has them, and inline vertices work in every PIO mode.
 
 Surfaces are 64x64 pixels of random ARGB8888 at offset 0; a pixel that changed was drawn. The
 packets go through rage128_cce_2d.py's run(), so the same rules apply: "in step" says whether the
@@ -604,6 +604,8 @@ def r128_tri_prim(t, case):
         seen = {drawn[p] for p in inner(tri) if p in drawn}
         took.append([next((i for i, c in enumerate(colours) if off(s, c) <= 1), -1) for s in sorted(seen)])
     t.result("vertex each triangle took its colour from", took, triangles=[list(o) for o in order])
+    # Direct3D's first vertex: a strip's oldest, and the one after the middle of a fan. The last is always the newest
+    t.check("vertices", [[i + (1 if fan else 0) if which == "first" else i + 2] for i in range(3)], took)
 
 
 # ------------------------------------------------------------ loading the state
