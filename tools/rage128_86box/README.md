@@ -20,4 +20,4 @@ interpreter, with one render thread: no recompiler, no GPU renderer.
     BOX=path/to/patched/86Box ./build.sh rules
     RULES=0xfbf ./suites.py build/rules OUT tex pipe
 
-2026-12-28, 86Box dc47c5cb0 against a RAGE 128 GL (runs of 2026-12-27): 294 of 1,008 pictures are the same, 737 with the rules.
+2026-12-27, 86Box dc47c5cb0 against a RAGE 128 GL (runs of 2026-12-27): 294 of 1,008 pictures are the same, 737 with the rules.
