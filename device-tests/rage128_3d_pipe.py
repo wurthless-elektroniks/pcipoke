@@ -377,15 +377,16 @@ def r128_pipe_fog(t, case):
         t.result("factor and level", sorted({(p.fog[i], split(p.after[i])[1]) for i in range(4096)}))
 
 
-TABLES = {"ramp": (0, 1), "fine": (0x40 / 256, 0x44 / 256), "sharp": (0x40 / 256, 0x44 / 256), "low": (0, 2 / 256), "high": (254 / 256, 1), "with-vertex": (0, 1), "with-z": (0x40 / 256, 0x44 / 256)}
+TABLES = {"ramp": (0, 1), "fine": (0x40 / 256, 0x44 / 256), "sharp": (0x40 / 256, 0x44 / 256), "low": (0, 2 / 256), "high": (254 / 256, 1), "last": (254 / 256, 1), "with-vertex": (0, 1), "with-z": (0x40 / 256, 0x44 / 256)}
 
 
 @test(requires=RAGE128_GL, cases=list(TABLES), seed=1)
 def r128_pipe_table(t, case):
-    """White pixels in black table fog, Z rising in 4096 steps: 64 rows, each a 64th of a pixel further than the last. The table is 0 to 255 in order; sharp: 0 and 255 in turn.
+    """White pixels in black table fog, Z rising in 4096 steps: 64 rows, each a 64th of a pixel further than the last. The table is 0 to 255 in order; sharp: 0 and 255 in turn; last: 0, but 255 in
+    entry 255, to see what the last entry is blended with.
     with-vertex: the vertices have a fog factor of 64 too; with-z: the Z test is on, with 16 bits. Logged: where the level changes, in 4096ths of the range."""
     lo, hi = TABLES[case]
-    entries = [255 * (i & 1) for i in range(256)] if case == "sharp" else list(range(256))
+    entries = {"sharp": [0, 255] * 128, "last": [0] * 255 + [255]}.get(case, list(range(256)))
     fmt = S.RHW | S.BGR | S.A | S.SPEC_F
     z = lambda x, y: lo + (hi - lo) * ((x - .5) + (y - .5) / 64 + 1 / 128) / 64         # noqa: E731
     vertices = [S.vertex(fmt, x, y, z(x, y), rhw=1.0, bgr=(1.0, 1.0, 1.0), a=1.0, spec_f=between(64) if case == "with-vertex" else 1.0)
