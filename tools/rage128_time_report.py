@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Tables of a device-tests/rage128_3d_time.py run.
+"""Tables of a device-tests/rage128_3d_time.py or rage128_3d_dma_time.py run.
 
     tools/rage128_time_report.py RUN
 """
@@ -60,6 +60,11 @@ def main():
         f"{v['us each']:.2f}", per(v["us each"], 1, engine), str(v["triangles"][1])])))
     print("\n" + table(["scene", "ms", "draws", "dwords", "pieces timed"], rows("r128_time_scene", lambda v: [
         f"{v['ms']:.1f}", str(v["draws"]), str(v["dwords"]), f"{v['pieces timed']} of {v['of']}"])))
+    dma = [[case, *(f"{got['time'][k]['ms']:.2f}" for k in ("whole", "no uploads", "uploads", "bus")), f"{got['time']['whole']['ms'] - got['time']['no uploads']['ms']:.2f}",
+            f"{got['time']['bus']['MB/s']:.0f}", f"{4 * got['scene']['upload dwords'] / 1024:.0f}", f"{4 * got['time']['whole']['dwords'] / 1024:.0f}"]
+           for case, got in found.get("r128_time_dma", {}).items() if "time" in got]
+    if dma:
+        print("\n" + table(["fetched by the card", "whole, ms", "no uploads", "uploads", "bus alone", "uploads add", "bus, MB/s", "uploads, KB", "all, KB"], dma))
 
 
 if __name__ == "__main__":

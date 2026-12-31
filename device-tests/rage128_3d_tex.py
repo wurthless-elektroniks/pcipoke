@@ -8,6 +8,7 @@ tiled. This is for the rest.
   r128_tex_s3tc      datatype 0 with the bits that Windows drivers choose a kind of S3TC block by: does this chip know them?
   r128_tex_palette   indexed textures: the entries' formats, nibble order, and how entries are numbered when they're loaded
   r128_tex_wrap      the four modes outside 0 to 1, nearest and bilinear, and far away
+  r128_tex_border    the border colour of Y8 and YUV textures: which byte is what, and is it converted?
   r128_tex_weight    how finely bilinear filtering blends, and where one nearest texel ends
   r128_tex_blend     four texels blended both ways
   r128_tex_lod       which level, or mix of two, for each filter, scale and LOD bias
@@ -26,7 +27,10 @@ What runs 20261227-162504, -163237 and -164426 say:
     the exponent plus the mantissa less one. It's rounded up to sixteenths; from 0 on it's MIN_BLEND's filter. MIN_BLEND 2 and 3 take the next whole level up, 4 and 5 blend
     in sixteenths, to nearest. The bias is signed.
   - No S3TC (run 20261227-190100): bits 27:26 of TEX_CNTL change nothing with datatype 0. The Rage 128 Pro has it.
-  - Mode 3 is OpenGL's old CLAMP: S and T stop at 0 and 1, so nearest texels never show the border colour, and bilinear ones have half of it at the edge and beyond.
+  - Mode 3 is OpenGL's old CLAMP: S and T stop at 0 and 1, so nearest texels never show the border colour, and bilinear ones have half of it at the edge and beyond:
+    8/16 at 0, 7/16 at 1.
+  - The border colour is A, R, G, B from the top byte down for ARGB8888, and A, Y, U, V for Y8 and the YUV ones (run 20261231-131131), which isn't an AYUV444 texel's order.
+    Y, U and V are blended first and then converted, for Y8 and AYUV444 too. So Y8's edge is only grey with U and V 80.
   - CI4 takes a byte a texel and its low nibble. Y8 is luma: (74 (Y - 16) + 32) >> 6 with Y held to 16 - 235. RGB8 is grey in alpha too. 10 has alpha in the high byte
     and an index in the low one. RGB888 isn't there: a byte a texel, in blue. The YUV ones are converted, see yuv(). Palette format 3 is 1555 and 4444 ORed, with alpha 255.
   - Alpha mask between two levels: each is filtered on its own, the smaller one's nearest texel decides if there's a pixel, and if the larger one's is clear only the smaller shows.
@@ -404,6 +408,101 @@ def r128_tex_wrap(t, case):
     else:
         t.result("across", "".join(show(c, 16) for c in rows[30]))
         t.result("down", "".join(show(row[30], 8) for row in rows))
+
+
+BYTES = {"31:24": 24, "23:16": 16, "15:8": 8, "7:0": 0}
+YUV_NAMES = {Y8: "y8", VYUY: "vyuy", YVYU: "yvyu", AYUV444: "ayuv"}
+
+
+def corners(x):
+    """r128_tex_border's place of a pixel's middle across (or down), in sixteenths of a texel from the first texel's middle. S and T stop at 0, and just below 1."""
+    return max(x - 20, -8) if x < 32 else min(x + 68, 119)
+
+
+def bordered(texel, border, pixels):
+    """The bilinear filter's sums for these pixels, a number for each of a texel's parts. texel(u, v) and border: tuples of parts."""
+    out = []
+    for x, y in pixels:
+        (u, wx), (v, wy) = divmod(corners(x), 16), divmod(corners(y), 16)
+        four = [texel(u + i, v + j) if 0 <= u + i < 8 and 0 <= v + j < 8 else border for j in (0, 1) for i in (0, 1)]
+        out.append(tuple((a * (16 - wx) + b * wx + 4 >> 3) * (16 - wy) + (c * (16 - wx) + d * wx + 4 >> 3) * wy + 16 >> 5 for a, b, c, d in zip(*four)))
+    return out
+
+
+def border_rules(rows, parts, register):
+    """The ways to read the border register that explain most pixels, and how many they get wrong. parts(u, v): a texel's Y, U and V.
+    "blended": Y, U and V are blended with the texels', then converted. "converted": the border is made a colour first, as each texel is. "colour": it's RGB already."""
+    colour = lambda c: S.rgb(yuv(*c))           # noqa: E731
+    texel = {"blended": parts, "converted": lambda u, v: colour(parts(u, v))}
+    texel["colour"] = texel["converted"]
+    byte = {name: register >> k & 255 for name, k in BYTES.items()}
+    chroma = {**byte, "128": 128}
+    tries = {("blended", (y, u, v)) for y in byte.values() for u in chroma.values() for v in chroma.values()}
+    tries |= {("converted", c) for _, c in tries} | {("colour", S.rgb(register))} | {("colour", (c, c, c)) for c in byte.values()}
+
+    def wrong(rule, pixels):
+        how, c = rule
+        got = bordered(texel[how], colour(c) if how == "converted" else c, pixels)
+        return sum((colour(g) if how == "blended" else g) != S.rgb(rows[y][x]) for g, (x, y) in zip(got, pixels))
+
+    few = [(x, y) for y in range(1, SIZE, 5) for x in range(y % 3, SIZE, 7)]
+    first = {rule: wrong(rule, few) for rule in tries}
+    least = min(first.values())
+    left = sorted(rule for rule in tries if first[rule] == least)
+    every = [(x, y) for y in range(SIZE) for x in range(SIZE)]
+    errors = {rule: wrong(rule, every) for rule in left[:24]}
+    least = min(errors.values())
+    names = lambda value, among: [n for n, b in among.items() if b == value]        # noqa: E731
+    out = []
+    for how, c in sorted(rule for rule in errors if errors[rule] == least):
+        keys = ("R", "G", "B") if how == "colour" else ("Y", "U", "V")
+        out.append({"how": how, **{k: names(value, byte if k in "YRGB" else chroma) for k, value in zip(keys, c)}})
+    return out, least
+
+
+@test(requires=RAGE128_GL, cases=[f"{n}-{c}" for n in YUV_NAMES.values() for c in ("00000000", "ffffffff", "7f2080e0", "3060a8d0")], seed=1)
+def r128_tex_border(t, case):
+    """The four corners of an 8x8 texture, one in each quarter of the picture, 16 pixels to a texel, with bilinear filtering and wrap mode 3, for one border colour.
+    12 pixels are outside, over the next 8 the border fades out, and the last 12 are between two texels. Texels are random, in the middle of their range so that few colours are cut off.
+    "coloured pixels": how many aren't grey, at the edge (where the border counts) and inside. "border": the readings of the register that explain the picture, by bits, and
+    the pixels they get wrong; bytes with the same value can't be told apart, nor 80 from no chroma ("128"), so 3060a8d0 is the one to go by. "alpha": the same for alpha,
+    "255" if the border is opaque. "across" and "down": the colours along row and column 24, past the first and last texel's edges."""
+    name, colour = case.split("-")
+    fmt, register = next(f for f, n in YUV_NAMES.items() if n == name), int(colour, 16)
+    rng = random.Random(t.rng.random())
+    luma, chroma = (lambda: rng.randrange(0x50, 0xB0)), (lambda: rng.randrange(0x70, 0x90))
+    if fmt == Y8:
+        data = bytes(luma() for _ in range(64))
+        parts = lambda u, v: (data[8 * v + u], 128, 128)            # noqa: E731
+    elif fmt == AYUV444:                # U, Y, V, A in memory
+        data = b"".join(bytes((chroma(), luma(), chroma(), rng.randrange(256))) for _ in range(64))
+        parts = lambda u, v: (data[4 * (8 * v + u) + 1], data[4 * (8 * v + u)], data[4 * (8 * v + u) + 2])          # noqa: E731
+    else:                               # a pair is Y U Y V or U Y V Y
+        at = 0 if fmt == VYUY else 1
+        data = b"".join(bytes((luma(), chroma()) if fmt == VYUY else (chroma(), luma())) for _ in range(64))
+        parts = lambda u, v: (data[2 * (8 * v + u) + at], data[2 * (8 * v + (u & ~1)) + 1 - at], data[2 * (8 * v + (u | 1)) + 1 - at])      # noqa: E731
+    t.save("texture", data)
+    vertices = []
+    for x0, y0 in ((0, 0), (32, 0), (0, 32), (32, 32)):
+        place = lambda c: (c / 16 - .75 if c < 32 else c / 16 + 4.75) / 8           # noqa: E731
+        s0, t0 = place(x0), place(y0)
+        vertices += quad(lambda x, y: (s0 + (x - x0) / 128, t0 + (y - y0) / 128), (x0, y0, x0 + 32, y0 + 32))       # noqa: B023
+    texture = unit(SOURCE, fmt, 3, s=BORDER, t=BORDER, least_filter=LINEAR, most_filter=LINEAR)
+    rows = picture(t, texture, vertices, [(SOURCE, data)], PRIM_TEXTURE_BORDER_COLOR_C=register)
+    inside = lambda x, y: 0 <= corners(x) < 112 and 0 <= corners(y) < 112           # noqa: E731
+    coloured = [inside(x, y) for y in range(SIZE) for x in range(SIZE) if len(set(S.rgb(rows[y][x]))) > 1]
+    t.result("coloured pixels", {"edge": coloured.count(False), "inside": coloured.count(True)})
+    best, wrong = border_rules(rows, parts, register)
+    t.result("border", best[:8], wrong=wrong)
+    own = (lambda u, v: (data[4 * (8 * v + u) + 3],)) if fmt == AYUV444 else (lambda u, v: (255,))
+    every = [(x, y) for y in range(SIZE) for x in range(SIZE)]
+    errors = {}
+    for value in {255, *(register >> k & 255 for k in BYTES.values())}:
+        errors[value] = sum(a != rows[y][x] >> 24 for (a,), (x, y) in zip(bordered(own, (value,), every), every))
+    least = min(errors.values())
+    t.result("alpha", [n for n, value in {**{n: register >> k & 255 for n, k in BYTES.items()}, "255": 255}.items() if errors[value] == least], wrong=least)
+    t.result("across", [f"{c:08x}" for c in rows[24]])
+    t.result("down", [f"{row[24]:08x}" for row in rows])
 
 
 WEIGHTS = ["linear-s", "linear-t", "nearest-s", "nearest-t", "linear-s-1555", "linear-s-565", "linear-s-1024", "nearest-s-1024", "linear-s-small", "linear-t-small", "linear-s-256"]

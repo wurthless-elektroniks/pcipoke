@@ -133,6 +133,43 @@ class Card(tri.Card):
         return T.DECODERS[name](raw, T.EXPAND[self.expand])
 
 
+class BorderCard(Card):
+    """The card's bilinear filter, and a border colour whose bytes mean what the arguments say. how: "blended", "converted" or "colour", as in r128_tex_border; y, u, v, a: the
+    bits a part comes from, or None for 128 (and 255 for a)."""
+
+    def __init__(self, how, y, u, v, a):
+        self.how, self.picks = how, (y, u, v, a)
+        super().__init__(weight=4)
+
+    def level(self, ctl, offset, w, h, linear, s, t):
+        T, fmt, reg = self.tex, ctl >> 16 & 15, self.r[0x1D38]
+        if ctl >> 8 & 3 != 3 or not linear or fmt not in T.YUV_NAMES:
+            return super().level(ctl, offset, w, h, linear, s, t)
+        rgb = lambda c: (c >> 16 & 255, c >> 8 & 255, c & 255)      # noqa: E731
+
+        def texel(u, v):
+            if not (0 <= u < 1 << w and 0 <= v < 1 << h):
+                y, cb, cr, a = [none if k is None else reg >> k & 255 for k, none in zip(self.picks, (0, 128, 128, 255))]
+                c = rgb(reg) if self.how == "colour" else (y, cb, cr) if self.how == "blended" else rgb(T.yuv(y, cb, cr))
+                return (*c, a)
+            row, a = self.vram[offset + (T.BITS[fmt] // 8 << w) * v:][:T.BITS[fmt] // 8 << w], 255
+            if fmt == T.Y8:
+                c = row[u], 128, 128
+            elif fmt == T.AYUV444:
+                b, g, r, a = row[4 * u:4 * u + 4]
+                c = g, b, r
+            else:
+                pair = row[u // 2 * 4:u // 2 * 4 + 4]
+                y0, cb, y1, cr = pair if fmt == T.VYUY else (pair[1], pair[0], pair[3], pair[2])
+                c = (y1 if u & 1 else y0), cb, cr
+            return (*(c if self.how == "blended" else rgb(T.yuv(*c))), a)
+
+        (x, fx), (y, fy) = (divmod(math.floor((min(max(c, 0), 1 - 2 ** -18) * (1 << n) - .5) * 16), 16) for c, n in ((s, w), (t, h)))
+        four = [texel(x + i, y + j) for j in (0, 1) for i in (0, 1)]
+        out = [(p * (16 - fx) + q * fx + 4 >> 3) * (16 - fy) + (r * (16 - fx) + z * fx + 4 >> 3) * fy + 16 >> 5 for p, q, r, z in zip(*four)]
+        return out[3] << 24 | (T.yuv(*out[:3]) & 0xFFFFFF if self.how == "blended" else out[0] << 16 | out[1] << 8 | out[2])
+
+
 def run(model, only=None):
     res = tempfile.mkdtemp()
     runner = Runner(pt.Rig(model), res, only=only, out=open(os.devnull, "w"))
@@ -195,6 +232,15 @@ def main():
     shift = [g - k for k, g in got["lod", "filter5-bias20", "levels"] if 0 < k < 5]
     check(all(abs(v - 1) < .04 for v in shift), "a LOD bias of one level")
     check(list(got["slope", "turned", "largest error"])[0] == "largest number", "another rule for the level")
+    parts = {24: "31:24", 16: "23:16", 8: "15:8", 0: "7:0", None: "128"}
+    for how, *picks in (("blended", 8, 0, 16, 24), ("blended", 16, 8, 0, 24), ("blended", 24, None, None, None), ("converted", 0, 24, 8, 16), ("colour", None, None, None, 24)):
+        failed, got, _ = run(BorderCard(how, *picks), {"r128_tex_border": None})
+        want = dict(zip("RGB", (["23:16"], ["15:8"], ["7:0"]))) if how == "colour" else {k: [parts[n]] for k, n in zip("YUV", picks)}
+        found = [got["border", f"{f}-3060a8d0", "border"] for f in ("y8", "vyuy", "yvyu", "ayuv")]
+        alpha = {str(got["border", f"{f}-3060a8d0", "alpha"]) for f in ("y8", "vyuy", "yvyu", "ayuv")}
+        check(not failed and found == [[{"how": how, **want}]] * 4 and alpha == {str(["255" if picks[3] is None else parts[picks[3]]])}, f"a border colour {how}, from bits {picks} {str(found[0])[:200]}")
+    grey = got["border", "y8-00000000", "coloured pixels"]
+    check(grey == {"edge": 0, "inside": 0} and got["border", "y8-7f2080e0", "coloured pixels"]["edge"] > 1000, "and whether the edge stays grey")
     print(f"\n{pt.failures} failure(s)")
     return 1 if pt.failures else 0
 
